@@ -2,15 +2,17 @@ import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { LogEntry } from '../src/api/models';
-import { filterLogs, lastEntries, NO_FILTER, stepsOf } from '../src/logs/logList';
+import { blockTitle, filterLogs, groupEntries, lastEntries, NO_FILTER, stepsOf } from '../src/logs/logList';
 import { LogsPane } from '../src/logs/LogsPane';
 import { ProblemList, previewProblems, RunFailureList } from '../src/problems/ProblemsPane';
-import { parseRunEvents } from '../src/runs/events';
-import { failedSteps } from '../src/runs/reducer';
+import { parseRunEvents, type RunEvent } from '../src/runs/events';
+import { failedSteps, initialRunState, reduceEvents } from '../src/runs/reducer';
 import { openStepLog, useRunStore } from '../src/runs/store';
 import { useSessionStore } from '../src/state/session';
 import { useView } from '../src/state/view';
+import chainsText from './fixtures/chains.events.jsonl?raw';
 import failingText from './fixtures/failing.events.jsonl?raw';
+import windowedText from './fixtures/windowed.events.jsonl?raw';
 import { mockApi, renderWithClient, withSubGraph } from './helpers';
 
 const SID = '20261013-153012-a1b2c3';
@@ -119,12 +121,181 @@ describe('LogsPane', () => {
     expect(await screen.findByText('from the server')).toBeInTheDocument();
   });
 
+  it('says when the server sent only the end of a long log', async () => {
+    mockApi({
+      [`GET /api/sessions/${SID}/runs`]: [runRecord('r1', 'completed')],
+      'GET /api/runs/r1/log': { run_id: 'r1', step: null, stream: null, entries: ENTRIES, truncated: true },
+    });
+    useSessionStore.getState().setSid(SID);
+    useRunStore.getState().resetFor(SID);
+    renderWithClient(<LogsPane />);
+    expect(await screen.findByText('Only the last part of this long log is shown.')).toBeInTheDocument();
+  });
+
+  it('collects the steps once for the same entries', async () => {
+    const user = userEvent.setup();
+    mockApi({ [`GET /api/sessions/${SID}/runs`]: [runRecord('r2', 'failed')] });
+    useSessionStore.getState().setSid(SID);
+    holdFailingRun();
+    // Only stepsOf reads `steps` while no step filter is set.
+    const steps = vi.fn(() => ['blow']);
+    const watched = Object.defineProperty(entry(99, null, 'stdout', 'watched'), 'steps', { get: steps });
+    const last = useRunStore.getState().last!;
+    useRunStore.setState({ last: { ...last, logs: [...last.logs, watched] } });
+    renderWithClient(<LogsPane />);
+    expect(screen.getByText('watched')).toBeInTheDocument();
+    const reads = steps.mock.calls.length;
+    expect(reads).toBeGreaterThan(0);
+    await user.type(screen.getByRole('searchbox'), 'wat');
+    expect(steps.mock.calls.length).toBe(reads);
+  });
+
   it('asks for a run when the session has none', async () => {
     mockApi({ [`GET /api/sessions/${SID}/runs`]: [] });
     useSessionStore.getState().setSid(SID);
     useRunStore.getState().resetFor(SID);
     renderWithClient(<LogsPane />);
     expect(await screen.findByText(/No runs yet/)).toBeInTheDocument();
+  });
+});
+
+/** An entry of one file of the chain `sv`. */
+function fileEntry(seq: number, instance: number, step: string, text: string, stream = 'stdout'): LogEntry {
+  return { ...entry(seq, step, stream, text), instance, chain: 'sv', label: `${'abc'[instance]}.raw` };
+}
+
+describe('the blocks of a mapped chain', () => {
+  const windowed = parseRunEvents(windowedText);
+  const LAST = 'D20241015-T050000.raw';
+
+  it('gathers the lines of files that run at once, at the first line of each', () => {
+    const done = { ...fileEntry(5, 0, '', 'file a.raw ... done (2.00s), 1 of 2', 'progress'), step: null, steps: ['sv'] };
+    const items = groupEntries([
+      entry(1, null, 'progress', 'sv: 2 files to compute'),
+      fileEntry(2, 0, 'sv', 'a1'),
+      fileEntry(3, 1, 'sv', 'b1'),
+      fileEntry(4, 0, 'sv', 'a2'),
+      done,
+      fileEntry(6, 1, 'sv', 'b2'),
+      entry(7, 'sv', 'progress', '[1/1] sv ... computed'),
+    ]);
+    const shape = items.map((item) => ('entries' in item ? [blockTitle(item), item.entries.map((e) => e.seq)] : item.seq));
+    expect(shape).toEqual([1, ['file a.raw ... done (2.00s), 1 of 2', [2, 4]], ['file b.raw', [3, 6]], 7]);
+  });
+
+  it('leaves entries that name no chain as they are, and names a block without a label', () => {
+    const before = [{ ...entry(1, 'sv', 'stdout', 'x'), instance: 2, chain: null }, entry(2, 'sv', 'stdout', 'y')];
+    expect(groupEntries(before)).toEqual(before);
+    const titles = groupEntries([
+      { ...fileEntry(1, 0, 'sv', 'x'), label: null },
+      { ...fileEntry(2, 1, 'sv', 'x'), label: '20' },
+      fileEntry(3, 2, 'sv', 'tb', 'traceback'),
+      { ...fileEntry(4, 3, 'sv', 'tb', 'traceback'), label: 'a.raw factor=2.5' },
+      { ...fileEntry(5, 4, 'sv', 'x'), label: '2.5' },
+      { ...fileEntry(6, 5, 'sv', 'x'), label: 'leg_1' },
+    ]).map((item) => 'entries' in item && blockTitle(item));
+    expect(titles).toEqual([
+      'item 1',
+      'item 20',
+      'file c.raw ... failed',
+      'item a.raw factor=2.5 ... failed',
+      'item 2.5',
+      'item leg_1',
+    ]);
+  });
+
+  it('offers and matches every step of a summarized chain', () => {
+    const logs = reduceEvents(initialRunState('r1'), parseRunEvents(chainsText).slice(0, 3)).logs;
+    expect(stepsOf(logs)).toHaveLength(14);
+    expect(filterLogs(logs, { ...NO_FILTER, step: 'read_raw' }).map((item) => item.seq)).toEqual([1]);
+    expect(filterLogs(logs, { ...NO_FILTER, step: 'compute_sv' }).map((item) => item.seq)).toEqual([1, 3]);
+  });
+
+  /** The pane over a run going, given some events. */
+  function openRun(events: RunEvent[]) {
+    mockApi({ [`GET /api/sessions/${SID}/runs`]: [runRecord('r1', 'running')] });
+    useSessionStore.getState().setSid(SID);
+    const store = useRunStore.getState();
+    store.resetFor(SID);
+    store.begin('r1');
+    store.apply('r1', events);
+    renderWithClient(<LogsPane />);
+  }
+  const follow = () => screen.getByRole('checkbox', { name: 'Follow' });
+
+  it('keeps the file running open and folds it once done', async () => {
+    const user = userEvent.setup();
+    openRun(windowed.slice(0, 19));
+    expect(screen.getByText(/window: 2 of 6 files have data in the window; 4 skipped/)).toBeInTheDocument();
+    expect(screen.queryByText(/start \(6 instances\)/)).toBeNull();
+    const first = screen.getByText(/T040000.raw ... done \(0.08s\), 1 of 2/);
+    expect(first.closest('details')).not.toHaveAttribute('open');
+    expect(screen.getByText(`file ${LAST}`).closest('details')).toHaveAttribute('open');
+    expect(screen.getByText('counted 6 pings')).toBeInTheDocument();
+    expect(screen.queryByText('counted 4 pings')).toBeNull();
+
+    act(() => useRunStore.getState().apply('r1', windowed.slice(19, 20)));
+    expect(screen.queryByText('counted 6 pings')).toBeNull();
+    expect(follow()).toBeChecked();
+
+    // Opening a block is reading it, so the list stops following.
+    await user.click(first);
+    expect(screen.getByText('counted 4 pings')).toBeInTheDocument();
+    expect(follow()).not.toBeChecked();
+    await user.click(first);
+    expect(screen.queryByText('counted 4 pings')).toBeNull();
+  });
+
+  it('does not fold the file being read when it finishes', async () => {
+    const user = userEvent.setup();
+    openRun(windowed.slice(0, 19));
+    await user.click(follow());
+    act(() => useRunStore.getState().apply('r1', windowed.slice(19)));
+    expect(screen.getByText('counted 6 pings')).toBeInTheDocument();
+  });
+
+  it('opens the blocks under a filter', async () => {
+    const user = userEvent.setup();
+    openRun(windowed);
+    expect(screen.queryByText(/counted/)).toBeNull();
+    await user.type(screen.getByRole('searchbox'), 'counted');
+    expect(screen.getAllByText(/counted/)).toHaveLength(2);
+    expect(screen.getByText(`file ${LAST}`)).toBeInTheDocument();
+    await user.clear(screen.getByRole('searchbox'));
+    expect(screen.queryByText(/counted/)).toBeNull();
+
+    await user.selectOptions(screen.getByRole('combobox', { name: 'Stream' }), 'stdout');
+    expect(screen.getAllByText(/counted/)).toHaveLength(2);
+    await user.selectOptions(screen.getByRole('combobox', { name: 'Stream' }), '');
+    await user.selectOptions(screen.getByRole('combobox', { name: 'Step' }), 'count');
+    expect(screen.getAllByText(/counted/)).toHaveLength(2);
+    expect(screen.queryByText(/windows touch this dataset/)).toBeNull();
+    // A step with nothing to compute has the summary and the files that read it.
+    await user.selectOptions(screen.getByRole('combobox', { name: 'Step' }), 'sv');
+    expect(screen.getByText(/sv: cached in user, 2 of 2 files/)).toBeInTheDocument();
+  });
+
+  it('shows a traceback inside a block, also one the user folded', async () => {
+    const user = userEvent.setup();
+    openRun(parseRunEvents(chainsText));
+    const heading = screen.getByText('file b.raw ... failed');
+    expect(screen.getByText(/OSError: gone/)).toBeInTheDocument();
+    act(() => openStepLog('e'));
+    expect(follow()).not.toBeChecked();
+    await user.click(screen.getByText('file b.raw ... failed'));
+    expect(screen.queryByText(/OSError: gone/)).toBeNull();
+    expect(heading).not.toBeInTheDocument();
+    act(() => openStepLog('e'));
+    expect(document.querySelector('[data-stream="traceback"]')).toHaveTextContent('OSError: gone');
+  });
+
+  it('keeps the newest entries of a long log, whatever block they are in', () => {
+    const logs = Array.from({ length: 6000 }, (_, seq) => fileEntry(seq, seq % 3, 'sv', `line ${seq}`));
+    const { shown, hidden } = lastEntries(logs);
+    expect(hidden).toBe(1000);
+    const blocks = groupEntries(shown);
+    expect(blocks).toHaveLength(3);
+    expect(blocks.reduce((sum, item) => sum + ('entries' in item ? item.entries.length : 0), 0)).toBe(5000);
   });
 });
 

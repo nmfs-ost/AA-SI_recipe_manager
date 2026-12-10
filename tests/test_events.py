@@ -20,6 +20,8 @@ from aa_recipe_manager.events import (
     MemoryEventSink,
     ProgressEventSink,
     RunEvent,
+    chain_lines,
+    instance_line,
 )
 from aa_recipe_manager.exceptions import PipelineExecutionError
 from aa_recipe_manager.executor import SequentialExecutor
@@ -120,6 +122,7 @@ def test_mapped_step_emits_one_instance_finished_per_instance(tmp_path):
     finished = [e for e in sink.of("step_finished") if e.data["step"] == "proc"][0]
     assert finished.data["instances"] == {
         "count": 3, "computed": 3, "cached": 0, "skipped": 0,
+        "empty_computed": 0, "empty_cached": 0,
     }
     assert len(finished.data["instance_seconds"]) == 3
 
@@ -481,3 +484,290 @@ def test_cli_names_the_member_a_raw_error_came_from(
     )
     assert ran.exit_code == 1
     assert "Step 'proc' failed (instance 0, 10):" in ran.output
+
+
+# ---------------------------------------------------------------------------
+# What a chain will do, and how far it has got
+# ---------------------------------------------------------------------------
+
+
+def _counts(compute=0, cached=0, empty=0, skipped=0, tier=None) -> dict:
+    return {
+        "compute": compute, "cached": cached, "empty": empty, "skipped": skipped,
+        "tier": tier,
+    }
+
+
+def _chain(members: dict, narrowed=None, unit="file", instances=3322) -> dict:
+    return {
+        "step": next(iter(members)), "chain": list(members), "instances": instances,
+        "unit": unit, "work": 0, "narrowed_by": narrowed, "members": members,
+    }
+
+
+_DIVE = [
+    "dive_sv", "dive_depth", "dive_mask", "dive_clean", "dive_crop", "dive_freq",
+    "dive_smooth", "dive_bin", "dive_remove_noise",
+]
+
+
+def test_chain_lines_for_a_window_the_span_index_settled():
+    skipped, cached = _counts(skipped=3322), _counts(cached=6, skipped=3316)
+    data = _chain(
+        {
+            "read_raw": skipped, "combine_raw": skipped, "extract_cal_params": skipped,
+            "compute_sv": {**cached, "tier": "survey"},
+            "compute_transducer_depth": {**cached, "tier": "survey"},
+            **{mid: _counts(compute=6, empty=3316) for mid in _DIVE},
+        },
+        {"step": "dive_sv", "empty": 3316, "unchecked": 0},
+    )
+    assert chain_lines(data) == [
+        "dive_sv: 6 of 3322 files have data in the window; 3316 skipped",
+        "read_raw, combine_raw, extract_cal_params: not needed",
+        "compute_sv, compute_transducer_depth: cached in survey, 6 of 6 files",
+        "dive_sv to dive_remove_noise (9 steps): 6 files to compute",
+    ]
+
+
+def test_chain_lines_while_the_window_is_not_known():
+    data = _chain(
+        {
+            "compute_sv": _counts(compute=22, cached=3300, tier="survey"),
+            **{mid: _counts(compute=3322) for mid in _DIVE},
+        },
+        {"step": "dive_sv", "empty": 0, "unchecked": 3322},
+    )
+    assert chain_lines(data) == [
+        "dive_sv: checking 3322 files for data in the window",
+        "compute_sv: cached in survey, 3300 of 3322 files",
+        "compute_sv: 22 files to compute",
+        "dive_sv to dive_remove_noise (9 steps): up to 3322 files to compute",
+    ]
+    data["narrowed_by"] = {"step": "dive_sv", "empty": 3000, "unchecked": 1}
+    assert chain_lines(data)[0] == (
+        "dive_sv: checking 1 of 3322 files for data in the window; 3000 skipped"
+    )
+
+
+def test_chain_lines_with_no_window_and_with_one_instance():
+    assert chain_lines(_chain({"a": _counts(compute=3322)})) == [
+        "a: 3322 files to compute"
+    ]
+    assert chain_lines(
+        _chain(
+            {"a": _counts(compute=1), "b": _counts(compute=1)},
+            {"step": "b", "empty": 0, "unchecked": 0},
+            unit="item",
+            instances=1,
+        )
+    ) == ["b: 1 of 1 item has data in the window", "a, b: 1 item to compute"]
+
+
+def test_chain_lines_name_a_range_only_for_steps_in_a_row():
+    """``x`` is cached in both tiers, so no one tier is named for it."""
+    compute, cached = _counts(compute=2), _counts(cached=2)
+    members = dict.fromkeys("abcd", compute) | {"x": cached} | {"e": compute}
+    assert chain_lines(_chain(members, instances=2)) == [
+        "x: cached, 2 of 2 files",
+        "a to d (4 steps), e: 2 files to compute",
+    ]
+
+
+def test_instance_line():
+    progress = {"done": 1, "work_done": 1, "work": 6, "unchecked": 0}
+    data = {
+        "instance": 4, "seconds": 89.0, "unit": "file", "work": True,
+        "label": "D20160814-T135002.raw", "progress": progress,
+    }
+    assert instance_line(data) == "file D20160814-T135002.raw ... done (89.00s), 1 of 6"
+    checking = {**progress, "unchecked": 9}
+    assert instance_line(
+        {**data, "label": None, "unit": "item", "progress": checking}
+    ) == "item 5 ... done (89.00s), 1 so far"
+    assert instance_line({**data, "work": False}) is None
+    recorded_before = {"step": "a", "instance": 0, "count": 3, "seconds": 1.0}
+    assert instance_line(recorded_before) is None
+
+
+def test_chain_started_comes_before_its_members_starts(tmp_path):
+    sink = MemoryEventSink()
+    api.execute(FIXTURES / "mapped.yaml", user_cache_dir=tmp_path, events=sink)
+    marked = [
+        (e.kind, e.data["step"], e.data.get("summarized"))
+        for e in sink.events
+        if e.kind in ("chain_started", "step_started", "step_finished")
+    ]
+    assert marked[2:7] == [
+        ("chain_started", "proc", None),
+        ("step_started", "proc", True),
+        ("step_started", "proc2", True),
+        ("step_finished", "proc", False),
+        ("step_finished", "proc2", False),
+    ]
+    assert marked[0] == ("step_started", "seg", False)
+    assert sink.of("chain_started")[0].data == {
+        "step": "proc", "chain": ["proc", "proc2"], "instances": 3, "unit": "item",
+        "work": 3, "narrowed_by": None,
+        "members": {"proc": _counts(compute=3), "proc2": _counts(compute=3)},
+    }
+    done = [e.data for e in sink.of("instance_finished")]
+    assert [d["label"] for d in done] == ["10", "20", "30"]
+    assert all(d["work"] and d["empty"] == [] for d in done)
+    assert [(d["progress"]["work_done"], d["progress"]["work"]) for d in done] == [
+        (1, 3), (2, 3), (3, 3),
+    ]
+    assert all(d["progress"]["eta_seconds"] is not None for d in done)
+    assert done[-1]["progress"]["eta_seconds"] == 0.0
+
+
+def test_a_settled_chain_is_summarized_and_finishes_last(tmp_path, capsys):
+    """Only proc2 is saved, so a second run to it loads it and skips proc."""
+    options = dict(user_cache_dir=tmp_path, targets=["proc2"])
+    api.execute(FIXTURES / "mapped.yaml", **options)
+    sink = MemoryEventSink()
+    api.execute(
+        FIXTURES / "mapped.yaml", events=sink, progress=_CLIProgress(), **options
+    )
+    data = sink.of("chain_started")[0].data
+    assert data["work"] == 0
+    assert data["members"] == {
+        "proc": _counts(skipped=3), "proc2": _counts(cached=3, tier="user"),
+    }
+    ends = [e for e in sink.of("step_finished") if e.data["step"] in data["chain"]]
+    assert all(e.data["summarized"] for e in ends)
+    assert ends[0].seq > sink.of("instance_finished")[-1].seq
+    assert not any(e.data["work"] for e in sink.of("instance_finished"))
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[-2:] == [
+        "proc: not needed", "proc2: cached in user, 3 of 3 items",
+    ]
+    replay = ProgressEventSink(_CLIProgress())
+    for event in sink.events:
+        replay.emit(event)
+    assert capsys.readouterr().out.splitlines() == lines
+
+
+def test_a_listed_entry_that_is_not_whole_is_counted_as_work(tmp_path, capsys):
+    """The forecast takes the listing at its word; the tally and the end do not."""
+    options = dict(user_cache_dir=tmp_path, targets=["proc2"])
+    api.execute(FIXTURES / "mapped.yaml", **options)
+    next(tmp_path.glob("proc2/*/meta.json")).unlink()
+    sink = MemoryEventSink()
+    api.execute(
+        FIXTURES / "mapped.yaml", events=sink, progress=_CLIProgress(), **options
+    )
+    assert sink.of("chain_started")[0].data["work"] == 0
+    last = sink.of("instance_finished")[-1].data["progress"]
+    assert (last["work_done"], last["work"]) == (1, 1)
+    ends = {e.data["step"]: e.data for e in sink.of("step_finished")}
+    assert ends["proc2"]["disposition"] == "computed"
+    assert ends["proc2"]["summarized"] is False
+    out = capsys.readouterr().out
+    assert "1 of 1" in out and "proc2 ... ok" in out
+
+
+def test_a_forced_run_and_one_with_no_store_forecast_everything(tmp_path):
+    api.execute(FIXTURES / "mapped.yaml", user_cache_dir=tmp_path)
+    for options in ({"force": True}, {"no_checkpoints": True}):
+        sink = MemoryEventSink()
+        api.execute(
+            FIXTURES / "mapped.yaml", user_cache_dir=tmp_path, events=sink, **options
+        )
+        (started,) = sink.of("chain_started")
+        assert started.data["work"] == 3
+        assert started.data["members"]["proc2"] == _counts(compute=3)
+
+
+def test_a_swept_chain_reports_its_combinations(tmp_path):
+    from aa_recipe_manager.model.types import SweepDeclaration
+
+    swept = H.step(
+        "swept", "scale", inputs={"x": "${start.v}"}, in_ports={"x": H.INT},
+        out_ports={"out": H.INT}, output_map={"out": "__return__"},
+        param_decls={"factor": ParamDeclaration(type="int")},
+        sweep=SweepDeclaration(param_lists={"factor": [2, 3]}),
+    )
+    start = H.step(
+        "start", "const7", out_ports={"v": H.INT}, output_map={"v": "__return__"}
+    )
+    sink = MemoryEventSink()
+    SequentialExecutor().execute(
+        H.build([start, swept]), user_cache_dir=tmp_path, events=sink
+    )
+    started = sink.of("chain_started")[0].data
+    assert (started["unit"], started["instances"], started["work"]) == ("item", 2, 2)
+    labels = [e.data["label"] for e in sink.of("instance_finished")]
+    assert labels == ["factor=2", "factor=3"]
+
+
+def test_log_text_is_tagged_with_its_instance(tmp_path):
+    """partial_lines leaves a held tail, which must stay with its own instance."""
+    sink = MemoryEventSink()
+    SequentialExecutor().execute(
+        H.build(H.map_collect_steps(mapped_callable="partial_lines")),
+        user_cache_dir=tmp_path,
+        events=sink,
+    )
+    logs = [e for e in sink.of("log") if e.data["step"] == "proc"]
+    texts: dict = {}
+    for event in logs:
+        data = event.data
+        assert data["chain"] == "proc"
+        key = (data["instance"], data["label"])
+        texts[key] = texts.get(key, "") + data["text"]
+    assert texts == {
+        (i, str(10 * i + 10)): "first line\nsecond line\ntail" for i in range(3)
+    }
+    for done in sink.of("instance_finished"):
+        own = [e for e in logs if e.data["instance"] == done.data["instance"]]
+        assert own[-1].seq < done.seq
+
+
+def test_a_held_partial_line_is_sent_when_the_instance_changes():
+    from aa_recipe_manager.events import EventEmitter, LogTap
+    from aa_recipe_manager.executor.runtime_context import (
+        ChainInstance,
+        execution_context,
+    )
+
+    sink = MemoryEventSink()
+    tap = LogTap(EventEmitter(sink))
+    for index in (0, 1):
+        with execution_context(step_id="a", instance=ChainInstance("a", index)):
+            tap.write("stdout", f"tail {index}")
+    tap.flush()
+    assert [(e.data["instance"], e.data["text"]) for e in sink.events] == [
+        (0, "tail 0"), (1, "tail 1"),
+    ]
+
+
+def test_the_cli_lists_finished_files_only_for_a_short_chain(capsys):
+    def finish(progress, work_done, work):
+        progress.on_instance_end({
+            "step": "a", "instance": work_done - 1, "seconds": 1.0, "unit": "file",
+            "label": f"{work_done}.raw", "work": True,
+            "progress": {"work_done": work_done, "work": work, "unchecked": 0},
+        })
+
+    for work, printed in ((20, 20), (21, 0), (0, 20)):
+        progress = _CLIProgress()
+        progress.on_chain_start(
+            {**_chain({"a": _counts(compute=work)}, instances=30), "work": work}
+        )
+        capsys.readouterr()
+        for done in range(1, 31 if work == 0 else work + 1):
+            finish(progress, done, max(done, work))
+        assert len(capsys.readouterr().out.splitlines()) == printed, work
+
+
+def test_a_failed_instance_names_its_chain_and_label(tmp_path):
+    sink = MemoryEventSink()
+    with pytest.raises(PipelineExecutionError):
+        SequentialExecutor().execute(
+            H.build(H.map_collect_steps(mapped_callable="boom")),
+            user_cache_dir=tmp_path,
+            events=sink,
+        )
+    failed = sink.of("step_failed")[0].data
+    assert (failed["head"], failed["instance"], failed["label"]) == ("proc", 0, "10")

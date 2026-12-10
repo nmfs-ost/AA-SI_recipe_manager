@@ -15,6 +15,8 @@ import { runMarks, stepBadges } from '../src/runs/badges';
 import failingText from './fixtures/failing.events.jsonl?raw';
 import flatText from './fixtures/flat.events.jsonl?raw';
 import mappedText from './fixtures/mapped.events.jsonl?raw';
+import unindexedText from './fixtures/unindexed.events.jsonl?raw';
+import windowedText from './fixtures/windowed.events.jsonl?raw';
 import { withSubGraph } from './helpers';
 
 const flat = parseRunEvents(flatText);
@@ -210,5 +212,91 @@ describe('reduceEvent', () => {
     const snapshot = structuredClone({ ...before, seen: [...before.seen] });
     reduceEvents(before, flat.slice(4));
     expect({ ...before, seen: [...before.seen] }).toEqual(snapshot);
+  });
+});
+
+describe('a mapped chain with a forecast', () => {
+  const windowed = parseRunEvents(windowedText);
+  const unindexed = parseRunEvents(unindexedText);
+  const upTo = (events: RunEvent[], seq: number) => fold(events.filter((item) => item.seq <= seq));
+
+  it('settles the steps with nothing to compute and counts the files of the others', () => {
+    const started = upTo(windowed, 10);
+    expect(started.steps.sv).toMatchObject({ status: 'running', settled: { kind: 'cached', text: 'cached in user, 2 of 2 files' } });
+    expect(started.steps.sv.work).toBeUndefined();
+    expect(started.steps.window.narrowed).toEqual({ kept: 2, total: 6, unit: 'file' });
+    expect(started.steps.count.work).toEqual({ done: 0, total: 2, unit: 'file', checking: false });
+    // The four files outside the window move nothing.
+    expect(upTo(windowed, 14).steps.count.work).toMatchObject({ done: 0, total: 2 });
+    const one = upTo(windowed, 17);
+    expect(one.steps.count.work).toMatchObject({ done: 1, total: 2 });
+    expect(one.steps.window.work).toBe(one.steps.count.work);
+    expect([...one.chains.sv.finished]).toEqual([0, 1, 2, 3, 4]);
+
+    const done = fold(windowed);
+    expect(done.steps.sv).toMatchObject({ status: 'hit-user-cache', settled: { kind: 'cached', text: 'cached in user, 2 of 2 files' } });
+    expect(done.steps.count.status).toBe('computed');
+    expect(done.steps.count.work).toBeUndefined();
+    expect(done.steps.count.instances).toMatchObject({ computed: 6, emptyComputed: 4 });
+  });
+
+  it('counts the files gone through while the window has files to check', () => {
+    expect(upTo(unindexed, 10).steps.window).toMatchObject({ work: { done: 0, total: 6, checking: true } });
+    expect(upTo(unindexed, 10).steps.window.narrowed).toBeUndefined();
+    expect(upTo(unindexed, 13).steps.count.work).toEqual({ done: 3, total: 6, unit: 'file', checking: true });
+    const done = fold(unindexed);
+    expect(done.steps.window).toMatchObject({ narrowed: { kept: 2, total: 6 }, work: undefined });
+  });
+
+  it.each([
+    ['windowed', windowed],
+    ['unindexed', unindexed],
+  ])('gives the same state for the %s run in one batch, one by one and replayed', (_, events) => {
+    const once = fold(events);
+    expect(reduceEvents(initialRunState('r1'), events)).toEqual(once);
+    expect(fold([...events, ...events])).toEqual(once);
+    for (const seed of [1, 7, 42]) expect(statuses(fold(shuffled(events, seed)))).toEqual(statuses(once));
+  });
+
+  it('takes a step back to running when an instance computes what the forecast called cached', () => {
+    const before = upTo(windowed, 16);
+    const finished = windowed[16];
+    const wrong = { ...finished, data: { ...finished.data, members: { sv: 'computed', window: 'computed', count: 'computed' } } };
+    const after = reduceEvent(before, wrong);
+    expect(before.steps.sv.settled).toBeDefined();
+    expect(after.steps.sv.settled).toBeUndefined();
+    expect(after.steps.sv).toMatchObject({ status: 'running', work: { done: 1, total: 2 } });
+    // An empty result is not work.
+    const empty = { ...wrong, data: { ...wrong.data, empty: ['sv'] } };
+    expect(reduceEvent(before, empty).steps.sv.settled).toBeDefined();
+  });
+
+  it('says a step whose every result is empty has no data', () => {
+    const end = (instances: Record<string, number>, summarized = false) =>
+      reduceEvent(
+        upTo(windowed, 20),
+        event(21, 'step_finished', { step: 'window', disposition: 'computed', index: 4, total: 6, instances, summarized }),
+      ).steps.window;
+    const none = end({ count: 6, computed: 1, cached: 0, skipped: 5, empty_computed: 1, empty_cached: 0 });
+    expect(none.settled).toEqual({ kind: 'no-data', text: 'no data' });
+    expect(end({ count: 6, computed: 2, cached: 1, skipped: 3, empty_computed: 1, empty_cached: 0 }).settled).toBeUndefined();
+  });
+
+  it('says a step called not needed was loaded once a file loads it', () => {
+    const started = windowed[6];
+    const members = started.data.members as Record<string, object>;
+    const forecast = { ...started, data: { ...started.data, members: { ...members, sv: { ...members.window, compute: 0, skipped: 6 } } } };
+    const events = windowed.map((item) => (item === started ? forecast : item));
+    expect(upTo(events, 16).steps.sv.settled).toEqual({ kind: 'not-needed', text: 'not needed' });
+    const loaded = { kind: 'cached', text: 'loaded from cache' };
+    expect(upTo(events, 17).steps.sv).toMatchObject({ status: 'running', settled: loaded });
+    expect(upTo(events, 21).steps.sv).toMatchObject({ status: 'hit-user-cache', settled: loaded });
+    // The step's final counts are enough.
+    expect(reduceEvent(upTo(events, 16), windowed[20]).steps.sv.settled).toEqual(loaded);
+  });
+
+  it('does not call a failed step settled', () => {
+    const failed = event(17, 'step_failed', { step: 'sv', index: 3, total: 6, chain: ['sv', 'window', 'count'] });
+    expect(reduceEvent(upTo(windowed, 16), failed).steps.sv).toMatchObject({ status: 'failed', settled: undefined });
   });
 });

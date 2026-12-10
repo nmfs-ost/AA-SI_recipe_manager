@@ -1059,16 +1059,29 @@ export interface components {
                 [key: string]: unknown;
             };
         };
-        /** LogEntry */
+        /**
+         * LogEntry
+         * @description One entry of a run's log.
+         *
+         *     ``chain``, ``instance`` and ``label`` name the mapped chain instance (the
+         *     file) an entry came from. ``steps`` lists the steps a line about a whole
+         *     chain or file covers, whose ``step`` is then null.
+         */
         LogEntry: {
             /** Buffered */
             buffered: boolean;
+            /** Chain */
+            chain?: string | null;
             /** Instance */
             instance?: unknown;
+            /** Label */
+            label?: string | null;
             /** Seq */
             seq: number;
             /** Step */
             step: string | null;
+            /** Steps */
+            steps?: string[] | null;
             /** Stream */
             stream: string;
             /** Text */
@@ -1637,6 +1650,11 @@ export interface components {
             /** Artifacts */
             artifacts: components["schemas"]["ArtifactModel"][];
             echogram: components["schemas"]["EchogramBlock"];
+            /**
+             * Empty
+             * @default 0
+             */
+            empty: number;
             /** Fanned Out */
             fanned_out: boolean;
             /** Found */
@@ -1664,8 +1682,20 @@ export interface components {
             held_by: string[];
             /** Instances */
             instances: number | null;
+            /**
+             * Instances Empty
+             * @default 0
+             */
+            instances_empty: number;
             /** Instances Held */
             instances_held: {
+                [key: string]: number;
+            };
+            /**
+             * Instances Held Data
+             * @default {}
+             */
+            instances_held_data: {
                 [key: string]: number;
             };
             /** Note */

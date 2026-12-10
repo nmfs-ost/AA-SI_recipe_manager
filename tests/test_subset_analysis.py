@@ -20,6 +20,7 @@ reads per window for a value nobody looks at.
 from __future__ import annotations
 
 import collections
+import json
 import sys
 import types
 from pathlib import Path
@@ -186,12 +187,14 @@ def test_an_empty_instance_passes_through_without_invoking_the_op(tmp_path, help
     assert result.outputs["total"]["n"] == 140
 
 
-def test_an_empty_instance_is_checkpointed_as_nulls(tmp_path, helpers):
-    """An empty instance is saved as JSON nulls, so it is a cache hit later."""
+def test_an_empty_instance_is_recorded_so_it_is_a_cache_hit_later(tmp_path, helpers):
+    """The eight empty instances share one index file; the two others save."""
     _run(tmp_path, _recipe())
 
     entries = list((tmp_path / "cache").rglob("derive/*/meta.json"))
-    assert len(entries) == 10
+    assert len(entries) == 2
+    (index,) = (tmp_path / "cache" / "_empty_index" / "derive").glob("*.json")
+    assert len(json.loads(index.read_text())["instances"]) == 8
     assert not list((tmp_path / "cache").rglob("derive/**/*.pkl"))
     helpers.calls.clear()
     _run(tmp_path, _recipe())
@@ -230,18 +233,21 @@ def test_the_client_does_not_reload_a_member_nothing_outside_reads(
     assert load_counts["fetch"] == 20, "and reading it is what loads it"
 
 
-def test_a_member_something_outside_reads_is_still_loaded(tmp_path, helpers, load_counts):
-    """derive feeds the collector, so the client must materialise it.
+def test_a_member_something_outside_reads_reaches_the_client(
+    tmp_path, helpers, load_counts
+):
+    """derive feeds the collector, so the client must hold its values.
 
     Every derive instance is checkpointed, the nine empty ones as JSON nulls.
-    The empty ones travel back with their None value, so the client reloads
-    only the one that holds data.
+    The empty ones travel back with their None value, and the one that holds
+    data is a small JSON value that travels back too, so the client reloads
+    none of them.
     """
     _run(tmp_path, _recipe())
     load_counts.clear()
 
     result = _run(tmp_path, _recipe(keep="[50]"))
 
-    assert load_counts["derive"] == 1
+    assert load_counts["derive"] == 0
     assert result.outputs["derive"]["value"].count(None) == 9
     assert result.outputs["total"]["n"] == 100

@@ -237,6 +237,16 @@ def ping_count(ds: Any, fail_on: int | None = None) -> int:
     return int(ds.sizes["ping_time"])
 
 
+def file_offset(item: int) -> int:
+    """A per-file value a later step takes as a param, as a transducer depth is."""
+    return 100 + item
+
+
+def count_items(values: list) -> int:
+    """How many values it was given."""
+    return len(values)
+
+
 def sum_present(values: list) -> int:
     """Sum of the values that are not None."""
     return sum(v for v in values if v is not None)

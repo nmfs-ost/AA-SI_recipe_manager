@@ -6,8 +6,17 @@
  */
 import { stepNodes, type Graph, type GraphInclude } from '../api/graph';
 import type { Preview, StepPreview } from '../api/models';
-import { type RunState, type StepRunState, type StepStatus } from './reducer';
-import { LOADED_SURVEY, LOADED_USER, NOT_NEEDED, SKIPPED_CACHED } from './wording';
+import { plural } from '../text';
+import { windowText } from './progress';
+import { type RunState, type Settled, type StepRunState, type StepStatus } from './reducer';
+import {
+  CHAIN_NOT_NEEDED_TITLE,
+  LOADED_SURVEY,
+  LOADED_USER,
+  NO_DATA_TITLE,
+  NOT_NEEDED,
+  SKIPPED_CACHED,
+} from './wording';
 
 export type Predicted = 'survey' | 'user' | 'marker' | 'compute' | 'skipped' | 'pruned' | 'untargeted' | 'unknown';
 
@@ -19,8 +28,16 @@ export interface StepBadge {
   predicted: Predicted | null;
   /** Fill, from the run shown. */
   actual: StepStatus | null;
-  /** Instances done of a mapped step. */
-  progress: { done: number; count: number | null } | null;
+  /**
+   * The files done of those with work, or the instances done, of a mapped
+   * step; null for a settled step and for one that is done, whose own counts
+   * can differ from its chain's.
+   */
+  progress: { done: number; count: number | null; title?: string } | null;
+  /** Why the run has nothing to compute for a mapped step, as a tooltip. */
+  settled?: string | null;
+  /** What a step's time window left of the files: "6 of 3322", and the sentence that explains it. */
+  narrowed?: { text: string; title: string } | null;
   /** The tier holding a result for the current hash (first in read order). */
   saved: 'S' | 'U' | null;
   /** A result is written by the run previewed: a pinned target, or a step the recipe checkpoints. */
@@ -34,7 +51,7 @@ export interface StepBadge {
   /** A result for the current hash is on disk (savedOnDisk), so the echogram pane can draw it. */
   onDisk: boolean;
   /** Some instances of a fanned out step are held and not all, as "2 of 3". */
-  partly: { count: number; of: number | null } | null;
+  partly: { count: number; of: number | null; withData: boolean } | null;
   /** The run going will compute or load the step, and has not started it yet. */
   waiting: boolean;
   note: string | null;
@@ -94,6 +111,52 @@ export function statusText(status: string, tier: string | null = null): string {
   return STATUS_TEXT[status] ?? status;
 }
 
+/**
+ * Statuses that read "nothing to compute" for a settled step, also when its
+ * chain stopped early; a cache hit keeps its own words and marks.
+ */
+const SETTLED_STATUSES: ReadonlySet<StepStatus | null> = new Set<StepStatus>([
+  'running',
+  'skipped',
+  'computed',
+  'stopped',
+]);
+
+/** Why the run has nothing to compute for a step, as the inspector words it, or null. */
+export function settledText(step: StepRunState): string | null {
+  return step.settled && SETTLED_STATUSES.has(step.status) ? step.settled.text : null;
+}
+
+/** The run shown has nothing to compute for the step, though its chain may still be going. */
+export function settledInRun(badge: StepBadge): boolean {
+  return Boolean(badge.settled) && SETTLED_STATUSES.has(badge.actual);
+}
+
+/** The step runs now, with something to compute. */
+export function runningNow(badge: StepBadge): boolean {
+  return badge.actual === 'running' && !settledInRun(badge);
+}
+
+/** The tooltip of a settled step: "Cached in survey, 6 of 6 files". */
+function settledTitle({ kind, text }: Settled): string {
+  if (kind === 'not-needed') return CHAIN_NOT_NEEDED_TITLE;
+  if (kind === 'no-data') return NO_DATA_TITLE;
+  return text[0].toUpperCase() + text.slice(1);
+}
+
+/** Statuses of a step the run has done: computed, loaded, or skipped at run time. */
+const DONE: ReadonlySet<StepStatus> = new Set(['computed', 'hit-user-cache', 'hit-survey-cache', 'marker', 'skipped']);
+
+/** The chip of a mapped step: "2/6" files with work, or the instances done of a run without a forecast. */
+function stepProgress(step: StepRunState | undefined): StepBadge['progress'] {
+  if (!step || step.settled || DONE.has(step.status)) return null;
+  const { work, instances } = step;
+  if (!work) return instances.count === null ? null : { done: instances.done, count: instances.count };
+  const { done, total, unit, checking } = work;
+  if (!total) return null;
+  return { done, count: total, title: `${done} of ${plural(total, unit)} ${checking ? 'checked' : 'done'}` };
+}
+
 /** A later step's saved result stands in for the step, predicted or actual. */
 export function skippedCached(badge: StepBadge): boolean {
   return [badge.predicted, badge.actual].some((status) => status === 'pruned' || status === 'skipped');
@@ -116,7 +179,7 @@ const RESULT_STATUSES: ReadonlySet<StepStatus> = new Set(['computed', 'hit-user-
 
 /** The run shown finished the step: it computed it, loaded it, or found it already done. */
 export function doneInRun(badge: StepBadge): boolean {
-  return badge.actual !== null && RESULT_STATUSES.has(badge.actual);
+  return badge.actual !== null && RESULT_STATUSES.has(badge.actual) && !settledInRun(badge);
 }
 
 /** The run's result for a step was made with another hash than the preview's (FR-54). */
@@ -124,18 +187,49 @@ export function staleResult(ahead: StepPreview | undefined, actual: StepRunState
   return Boolean(ahead && actual?.hash && RESULT_STATUSES.has(actual.status) && actual.hash !== ahead.step_hash);
 }
 
-/** Instances of a fanned out step some tier holds, when no tier holds them all. */
-export function partlyHeld(ahead: StepPreview | undefined): { count: number; of: number | null } | null {
-  if (!ahead || ahead.held_by.length > 0) return null;
+/** Instances of a fanned out step that may hold data, when the preview knows some to be empty. */
+function instancesWithData(ahead: StepPreview): number | null {
+  if (!ahead.instances_empty || ahead.instances === null) return null;
+  return ahead.instances - ahead.instances_empty;
+}
+
+/**
+ * The tiers holding a step's result: every instance, or for a fanned out step
+ * with files known to be empty, every instance that may hold data.
+ */
+export function holdingTiers(ahead: StepPreview | undefined): string[] {
+  if (!ahead) return [];
+  if (ahead.held_by.length > 0) return ahead.held_by;
+  const of = instancesWithData(ahead);
+  if (!of) return [];
+  return Object.entries(ahead.instances_held_data)
+    .filter(([, count]) => count >= of)
+    .map(([tier]) => tier);
+}
+
+/**
+ * Instances of a fanned out step some tier holds, when no tier holds them all.
+ * Counted over the instances that may hold data (`withData`) when the preview
+ * knows some to be empty, so a window's empty files do not count as missing.
+ */
+export function partlyHeld(
+  ahead: StepPreview | undefined,
+): { count: number; of: number | null; withData: boolean } | null {
+  if (!ahead || holdingTiers(ahead).length > 0) return null;
+  const of = instancesWithData(ahead);
+  if (of !== null) {
+    const count = Math.max(0, ...Object.values(ahead.instances_held_data));
+    return count > 0 ? { count, of, withData: true } : null;
+  }
   const count = Math.max(0, ...Object.values(ahead.instances_held));
-  return count > 0 ? { count, of: ahead.instances } : null;
+  return count > 0 ? { count, of: ahead.instances, withData: false } : null;
 }
 
 /**
  * Whether a step's result for the current hash is on disk, so the echogram
  * pane can draw it.
  *
- * A tier holds it (the current preview's held_by), or some of its instances
+ * A tier holds it (holdingTiers), or some of its instances
  * (partlyHeld), or the run shown read it from one, or computed it and wrote
  * it. Whether the run wrote it comes from the preview it was started with
  * (pinned, will-save or saved); only without one is a target taken as
@@ -155,7 +249,7 @@ export function savedOnDisk(
   start?: StepPreview,
   targeted = false,
 ): boolean {
-  if (ahead && (ahead.held_by.length > 0 || partlyHeld(ahead))) return true;
+  if (ahead && (holdingTiers(ahead).length > 0 || partlyHeld(ahead))) return true;
   if (!actual || staleResult(ahead, actual)) return false;
   if (actual.status === 'hit-user-cache' || actual.status === 'hit-survey-cache') return true;
   const written = start ? start.pinned || start.checkpoint !== 'memory-only' : targeted;
@@ -163,7 +257,7 @@ export function savedOnDisk(
 }
 
 function savedLetter(step: StepPreview | undefined): 'S' | 'U' | null {
-  const tier = step?.held_by[0];
+  const tier = holdingTiers(step)[0];
   if (tier === 'survey') return 'S';
   if (tier === 'user') return 'U';
   return null;
@@ -213,11 +307,18 @@ export function stepBadges(graph: Graph, preview: Preview | null, run: RunMarks 
     else if (live && actual?.planned) predicted = predictedOf(actual.planned, actual.tier);
     const planned = atStart ?? ahead;
     const saved = savedLetter(ahead);
-    const counts = actual?.instances;
+    const narrowed = actual?.narrowed;
     badges[node.id] = {
       predicted,
       actual: actual ? actual.status : null,
-      progress: counts && counts.count !== null ? { done: counts.done, count: counts.count } : null,
+      progress: stepProgress(actual),
+      settled: actual?.settled ? settledTitle(actual.settled) : null,
+      narrowed: narrowed
+        ? {
+            text: `${narrowed.kept} of ${narrowed.total}`,
+            title: windowText(narrowed.kept, narrowed.total, narrowed.unit),
+          }
+        : null,
       saved,
       willSave: saved === null && Boolean(planned && (planned.pinned || planned.checkpoint === 'will-save')),
       checkpointed: node.checkpoint === 'always',
@@ -262,14 +363,13 @@ export function includeSummary(include: GraphInclude, badges: Record<string, Ste
 /** Statuses of a step the run does not use. */
 const OUT_OF_RUN: ReadonlySet<StepStatus> = new Set(['untargeted', 'pruned']);
 
-/** Statuses of a step the run has done: computed, loaded, or skipped at run time. */
-const DONE: ReadonlySet<StepStatus> = new Set(['computed', 'hit-user-cache', 'hit-survey-cache', 'marker', 'skipped']);
-
 /**
  * A sub-recipe's progress in a run: "5 of 13 done", "complete" once every
  * member the run uses is done, or "failed"; null when the run uses none.
  * While mapped members run, their items are added, as "2 of 8 done, 150 of
- * 300 items".
+ * 300 items", or the files of their chain, as "2 of 8 done, 2 of 6 files". A
+ * member with nothing to compute counts as done while its chain runs, and
+ * when the chain stops early.
  *
  * Args:
  *   include: The sub-recipe.
@@ -279,11 +379,16 @@ export function includeProgress(include: GraphInclude, steps: Record<string, Ste
   const members = include.steps.map((id) => steps[id]).filter((step) => step && !OUT_OF_RUN.has(step.status));
   if (members.length === 0) return null;
   if (members.some((step) => step.status === 'failed')) return 'failed';
-  const done = members.filter((step) => DONE.has(step.status)).length;
+  const done = members.filter((step) => DONE.has(step.status) || settledText(step)).length;
   if (done === members.length) return 'complete';
   const text = `${done} of ${members.length} done`;
-  const mapped = members.filter((step) => step.status === 'running' && step.instances.count !== null);
+  const mapped = members.filter(
+    (step) => step.status === 'running' && !step.settled && step.instances.count !== null,
+  );
   if (mapped.length === 0) return text;
+  // The members of a chain share its files, so one of them speaks for it.
+  const work = mapped.find((step) => step.work)?.work;
+  if (work) return work.total ? `${text}, ${work.done} of ${plural(work.total, work.unit)}` : text;
   const items = mapped.reduce((sum, step) => sum + step.instances.done, 0);
   const count = mapped.reduce((sum, step) => sum + step.instances.count!, 0);
   return `${text}, ${items} of ${count} items`;

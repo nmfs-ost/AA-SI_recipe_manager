@@ -71,6 +71,16 @@ and leave cheap or very large intermediates unsaved. Data is stored as Zarr by
 default (`--checkpoint-format netcdf` or `pickle` for objects Zarr cannot
 hold).
 
+## Empty files of a windowed run
+
+A step that selects a time window, such as `select_ping_time_range` with
+`allow_empty`, returns nothing for a file the window misses, and every later
+per-file step is then empty for that file too. A saved per-file step keeps no
+entry for such a file. The file is listed in one small index for the step,
+under `_empty_index/` in the cache folder, and counts as cached everywhere an
+entry would: previews, `--only` runs and reruns. `aa-recipe artifacts` says
+how many files of a step are empty.
+
 ## Plots and files
 
 A step that writes a figure or a file is skipped like any other when its

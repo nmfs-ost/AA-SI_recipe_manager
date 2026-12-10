@@ -9,7 +9,7 @@ import { checkpointLook } from '../diagram/nodes/StepNode';
 import { showEchogram } from '../echogram/show';
 import { useSetCheckpoint } from '../editing/useSetCheckpoint';
 import { DraftActions, InputControl, InputProblems, useInputDraft } from '../inputs/InputsPane';
-import { staleResult, statusText, surveyBackedSteps } from '../runs/badges';
+import { settledText, staleResult, statusText, surveyBackedSteps } from '../runs/badges';
 import type { StepRunState } from '../runs/reducer';
 import { openStepLog, useShownRun } from '../runs/store';
 import { useCurrentPreview } from '../runs/usePreviewIntent';
@@ -41,6 +41,12 @@ import { StepParamForm } from './StepParamForm';
 function heldText(ahead: StepPreview): string {
   if (ahead.held_by.length === 0 && Object.keys(ahead.instances_held).length === 0) return 'none';
   if (!ahead.fanned_out) return ahead.held_by.join(', ');
+  if (ahead.instances_empty && ahead.instances !== null) {
+    const withData = ahead.instances - ahead.instances_empty;
+    return Object.entries(ahead.instances_held_data)
+      .map(([tier, count]) => `${tier} ${count}/${withData} with data`)
+      .join(', ');
+  }
   const of = ahead.instances === null ? '' : `/${ahead.instances}`;
   return Object.entries(ahead.instances_held)
     .map(([tier, count]) => `${tier} ${count}${of}`)
@@ -60,8 +66,10 @@ function thisRunText(ahead: StepPreview): string {
   return ahead.pinned ? `${text}, pinned as a target` : text;
 }
 
-/** The last actual outcome: "computed in 1.2 s (user)". */
+/** The last actual outcome: "computed in 1.2 s (user)", or "cached in survey, 6 of 6 files". */
 function actualText(actual: StepRunState): string {
+  const settled = settledText(actual);
+  if (settled) return settled;
   const parts: string[] = [statusText(actual.status)];
   if (actual.seconds !== null && actual.status !== 'running') parts.push(`in ${secondsText(actual.seconds)}`);
   const loaded = actual.status === 'hit-user-cache' || actual.status === 'hit-survey-cache';

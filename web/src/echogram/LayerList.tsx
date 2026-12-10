@@ -51,7 +51,7 @@ export function freshnessText(freshness: Freshness, drawn: boolean): string {
     case 'not_saved':
       return 'not saved at the current settings: showing the previous settings';
     case 'partial':
-      return `partly computed: ${freshness.held} of ${freshness.of ?? '?'} files`;
+      return `partly computed: ${freshness.held} of ${freshness.of ?? '?'} files${freshness.withData ? ' with data' : ''}`;
     default:
       return '';
   }

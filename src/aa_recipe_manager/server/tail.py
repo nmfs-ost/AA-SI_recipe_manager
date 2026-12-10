@@ -11,6 +11,8 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
 
+from aa_recipe_manager.events import chain_lines, instance_line
+
 #: The log stream of progress lines.
 PROGRESS_STREAM = "progress"
 
@@ -79,8 +81,11 @@ def _number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-def _spread(times: Sequence[float]) -> str:
+def _spread(times: Sequence[float], idle: bool = False) -> str:
+    """The spread of instance times; with ``idle`` instances, no average or least."""
     total = sum(times)
+    if idle:
+        return f"sum {_seconds(total)}, max {_seconds(max(times))}"
     return (
         f"sum {_seconds(total)}, avg {_seconds(total / len(times))}, "
         f"min {_seconds(min(times))}, max {_seconds(max(times))}"
@@ -118,35 +123,57 @@ def _run_started(data: dict[str, Any]) -> str:
     return f"run ... start ({', '.join(parts)})"
 
 
-def _step_started(data: dict[str, Any]) -> str:
+def _chain_started(data: dict[str, Any]) -> str:
+    return "\n".join(chain_lines(data))
+
+
+def _step_started(data: dict[str, Any]) -> str | None:
+    if data.get("summarized"):
+        return None
     instances = data.get("instances")
     count = f" ({_count(instances, 'instance')})" if _number(instances) else ""
     return f"{_prefix(data)} start{count}"
 
 
-def _step_finished(data: dict[str, Any]) -> str:
+def _step_finished(data: dict[str, Any]) -> str | None:
+    if data.get("summarized"):
+        return None
     disposition = str(data.get("disposition") or "")
+    label = _FINISHED_LABEL.get(disposition, disposition)
     instances = data.get("instances")
     times = data.get("instance_seconds") or []
     parts = []
+    idle = False
     if instances:
+        # The computed and cached counts include the instances with no data.
+        empty_computed = instances.get("empty_computed", 0)
+        empty_cached = instances.get("empty_cached", 0)
+        computed = instances["computed"] - empty_computed
+        loaded = instances["cached"] - empty_cached
+        empty = empty_computed + empty_cached
         counts = [
             f"{number} {word}"
             for number, word in (
-                (instances["computed"], "computed"),
-                (instances["cached"], "loaded"),
+                (computed, "computed"),
+                (loaded, "loaded"),
+                (empty, "empty"),
                 (instances["skipped"], "skipped"),
             )
             if number
         ]
         many = _count(instances["count"], "instance")
         parts.append(f"{many}: {', '.join(counts)}" if counts else many)
+        if empty and not computed and not loaded:
+            label = "no data"
+        elif empty and not computed and disposition == "computed":
+            label = "loaded from cache"
+        # Events recorded before the empty counts keep the full spread.
+        idle = "empty_computed" in instances and bool(empty or instances["skipped"])
     if disposition in _TIMED and _number(data.get("seconds")):
         if instances and len(times) >= 2:
-            parts.append(_spread(times))
+            parts.append(_spread(times, idle))
         else:
             parts.append(format_step_time(data["seconds"], times))
-    label = _FINISHED_LABEL.get(disposition, disposition)
     details = f" ({'; '.join(parts)})" if parts else ""
     return f"{_prefix(data)} {label}{details}"
 
@@ -166,6 +193,8 @@ def _run_finished(data: dict[str, Any]) -> str:
 
 _PROGRESS = {
     "run_started": _run_started,
+    "chain_started": _chain_started,
+    "instance_finished": instance_line,
     "step_started": _step_started,
     "step_finished": _step_finished,
     "step_failed": _step_failed,
@@ -183,6 +212,15 @@ def progress_text(event: dict[str, Any]) -> str | None:
     return render(event.get("data") or {}) if render else None
 
 
+def _chain_source(data: dict[str, Any]) -> dict[str, Any]:
+    """The fields of an entry that name the chain instance it belongs to."""
+    return {
+        "instance": data.get("instance"),
+        "chain": data.get("chain"),
+        "label": data.get("label"),
+    }
+
+
 def log_entries(
     events: list[dict[str, Any]], *, step: str | None, stream: str | None
 ) -> list[dict[str, Any]]:
@@ -193,33 +231,50 @@ def log_entries(
     lines. Each ``step_failed`` also becomes a ``traceback`` entry holding its
     traceback, or ``error_type: message`` when it has none. The client's
     reducer builds the same entries for the runs it holds.
+
+    A mapped chain's summary and the line of each finished instance with work
+    belong to no one step: they name theirs in ``steps``, which the step
+    filter matches too. ``chain`` and ``instance`` say which instance an entry
+    came from, and the Logs pane groups by them.
     """
     entries = []
     for event in events:
         kind = event.get("kind")
         data = event.get("data") or {}
-        owner = None if kind in ("run_started", "run_finished") else data.get("step")
+        owner = data.get("step")
+        steps = None
+        source: dict[str, Any] = {}
+        if kind in ("run_started", "run_finished"):
+            owner = None
+        elif kind == "chain_started":
+            owner, steps = None, data["chain"]
+        elif kind == "instance_finished":
+            owner = None
+            members = data.get("members") or {}
+            steps = [name for name in members if members[name] != "skipped"]
+            source = _chain_source({**data, "chain": data.get("step")})
         found = []
         progress = progress_text(event)
         if progress is not None:
-            found.append((PROGRESS_STREAM, progress, None, False))
+            found.append((PROGRESS_STREAM, progress, False, source))
         if kind == "log":
             found.append(
                 (
                     data.get("stream", "stdout"),
                     data.get("text", ""),
-                    data.get("instance"),
                     bool(data.get("buffered")),
+                    _chain_source(data),
                 )
             )
         elif kind == "step_failed":
             text = data.get("traceback") or (
                 f"{data.get('error_type')}: {data.get('message')}"
             )
-            found.append(("traceback", text, data.get("instance"), False))
-        for name, text, instance, buffered in found:
-            if step is not None and owner != step:
-                continue
+            source = _chain_source({**data, "chain": data.get("head")})
+            found.append(("traceback", text, False, source))
+        if step is not None and owner != step and step not in (steps or ()):
+            continue
+        for name, text, buffered, source in found:
             if stream is not None and name != stream:
                 continue
             entries.append(
@@ -230,7 +285,11 @@ def log_entries(
                     "stream": name,
                     "text": text,
                     "buffered": buffered,
-                    "instance": instance,
+                    "instance": None,
+                    "chain": None,
+                    "label": None,
+                    "steps": steps,
+                    **source,
                 }
             )
     return entries

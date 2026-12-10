@@ -199,6 +199,10 @@ class StorageLocation:
         One level only, so it stays cheap on an object store where a recursive
         glob would walk every file of every zarr store below. Empty when the
         directory does not exist.
+
+        A remote listing is read fresh and not kept. fsspec remembers a listing
+        for the life of the process and answers ``exists`` from it, so an entry
+        another process adds later would be reported missing.
         """
         if self.is_local:
             path = Path(self.url)
@@ -208,10 +212,14 @@ class StorageLocation:
                 StorageLocation.parse(str(p), self.storage_options)
                 for p in sorted(path.iterdir())
             ]
+        path = self.fs_path.rstrip("/")
+        self.fs.invalidate_cache(path)
         try:
-            names = self.fs.ls(self.fs_path.rstrip("/"), detail=False)
+            names = self.fs.ls(path, detail=False)
         except FileNotFoundError:
             return []
+        finally:
+            self.fs.invalidate_cache(path)
         return [
             StorageLocation.parse(self.fs.unstrip_protocol(n), self.storage_options)
             for n in sorted(names)

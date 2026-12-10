@@ -15,6 +15,21 @@ from aa_recipe_manager.storage import StorageLocation
 
 
 @dataclass(frozen=True)
+class ChainInstance:
+    """The instance of a mapped or swept chain that a step is running for.
+
+    Attributes:
+        chain: The chain's name in run events, its first member.
+        index: The instance's position in the fan out, from 0.
+        label: A short name for it, such as the file name, or None.
+    """
+
+    chain: str
+    index: int
+    label: str | None = None
+
+
+@dataclass(frozen=True)
 class ExecutionContext:
     mode: str | None = None
     user_cache_dir: Path | StorageLocation | None = None
@@ -32,6 +47,8 @@ class ExecutionContext:
     #: field is frozen but the list object is mutated in place. ``None`` when the
     #: executor is not collecting (e.g. generated notebooks).
     artifact_sink: list[str] | None = None
+    #: The chain instance being run, None outside a mapped or swept chain.
+    instance: ChainInstance | None = None
 
 
 _EXECUTION_CONTEXT: ContextVar[ExecutionContext] = ContextVar(
@@ -55,6 +72,7 @@ def execution_context(
     temp_dir: str | Path | StorageLocation | None = None,
     storage_options: Mapping[str, Any] | None = None,
     artifact_sink: list[str] | None = None,
+    instance: ChainInstance | None = None,
 ) -> Iterator[ExecutionContext]:
     """Temporarily set the recipe execution context for the current task.
 
@@ -83,6 +101,7 @@ def execution_context(
             # None instead so consumers can pass the value straight through.
             storage_options=dict(storage_options) if storage_options else None,
             artifact_sink=artifact_sink,
+            instance=instance,
         )
     )
     try:

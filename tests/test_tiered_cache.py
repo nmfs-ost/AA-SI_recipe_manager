@@ -461,6 +461,33 @@ class TestTieredStoreUnit:
 
 
 class TestManifest:
+    def test_an_error_between_steps_reaches_the_manifest_and_log(
+        self, helper_module, tmp_path, monkeypatch
+    ):
+        from aa_recipe_manager.executor.engine.runner import PipelineRunner
+
+        def lost(self, unit, state):
+            raise FileNotFoundError("no checkpoint for step 'first'")
+
+        monkeypatch.setattr(PipelineRunner, "_finalize_unit", lost)
+        with pytest.raises(FileNotFoundError):
+            SequentialExecutor().execute(
+                _linear_inc_dag(),
+                inputs={"seed": 1},
+                user_cache_dir=tmp_path / "cache",
+                checkpoint_mode="eager",
+            )
+        outputs = tmp_path / "outputs"
+        manifest = json.loads((outputs / MANIFEST_FILENAME).read_text(encoding="utf-8"))
+        assert manifest["status"] == "failed"
+        assert manifest["error"] == {
+            "type": "FileNotFoundError",
+            "message": "no checkpoint for step 'first'",
+            "step": None,
+        }
+        log = (outputs / "logs" / "standard_out.txt").read_text(encoding="utf-8")
+        assert "run FAILED: FileNotFoundError: no checkpoint for step 'first'" in log
+
     def test_manifest_records_dispositions_and_artifacts(
         self, helper_module, tmp_path, clear_memory_fs
     ):
@@ -488,6 +515,7 @@ class TestManifest:
         assert manifest["schema_version"] == 1
         assert manifest["run_id"] == result.run_id
         assert manifest["status"] == "completed"
+        assert "error" not in manifest
         assert manifest["write_tier"] == "user"
         assert manifest["recipe"] == {"name": "stage6_pipeline", "version": "1.0.0"}
         assert set(manifest["tiers"]) == {"user", "survey"}

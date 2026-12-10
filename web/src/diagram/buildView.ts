@@ -27,7 +27,7 @@ import {
   type StepNode,
 } from '../api/graph';
 import type { InputSource } from '../api/models';
-import { includeProgress, includeSummary, type StepBadge } from '../runs/badges';
+import { includeProgress, includeSummary, runningNow, type StepBadge } from '../runs/badges';
 import type { StepRunState } from '../runs/reducer';
 import type { Selection } from '../state/view';
 import { andList, plural, showValue, valueText } from '../text';
@@ -521,11 +521,11 @@ function includeMarks(
 ): Pick<IncludeData, 'summary' | 'surveyBacked' | 'status'> {
   if (!badges) return { summary: null, surveyBacked: false, status: null };
   const members = include.steps.map((id) => badges[id]).filter(Boolean);
-  const actual = new Set(members.map((badge) => badge.actual));
+  const failed = members.some((badge) => badge.actual === 'failed');
   return {
     summary: includeSummary(include, badges) || null,
     surveyBacked: members.length > 0 && members.every((badge) => badge.surveyBacked),
-    status: actual.has('failed') ? 'failed' : actual.has('running') ? 'running' : null,
+    status: failed ? 'failed' : members.some(runningNow) ? 'running' : null,
   };
 }
 

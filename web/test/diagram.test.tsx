@@ -336,14 +336,10 @@ describe('Diagram', () => {
       expect(useRunStore.getState().logStep).toBe('total');
     });
 
-    it("shows a sub-recipe's progress in the run going without moving a node", async () => {
-      useRunStore.getState().resetFor(SID);
-      renderWithClient(<Diagram />);
-      await laidOut();
-      const mark = () => nodeElement(CHAIN).querySelector('.rc-include-summary');
-      expect(mark()).toBeNull();
-      // The layout from estimates is redone once the nodes are measured; wait for it to settle.
-      const transforms = () => [CHAIN, 'total'].map((id) => nodeElement(id).style.transform).join(' ');
+    const transforms = () => [CHAIN, 'total'].map((id) => nodeElement(id).style.transform).join(' ');
+
+    /** The layout from estimates is redone once the nodes are measured; wait for it to settle. */
+    async function settledTransforms(): Promise<string> {
       let before = '';
       await waitFor(
         () => {
@@ -354,6 +350,16 @@ describe('Diagram', () => {
         },
         { interval: 100 },
       );
+      return before;
+    }
+
+    it("shows a sub-recipe's progress in the run going without moving a node", async () => {
+      useRunStore.getState().resetFor(SID);
+      renderWithClient(<Diagram />);
+      await laidOut();
+      const mark = () => nodeElement(CHAIN).querySelector('.rc-include-summary');
+      expect(mark()).toBeNull();
+      const before = await settledTransforms();
       const finished = (seq: number, step: string) => ({
         seq,
         time: seq,
@@ -442,6 +448,56 @@ describe('Diagram', () => {
       await waitFor(() => expect(waiting('total')).toBeNull());
       expect(done('seed')).not.toBeNull();
       expect(done('total')).toBeNull();
+    });
+
+    it('stops the spinner of a mapped step with nothing to compute, and brings it back if it computes', async () => {
+      const store = useRunStore.getState();
+      store.resetFor(SID);
+      store.begin('r1');
+      renderWithClient(<Diagram />);
+      await laidOut();
+      const before = await settledTransforms();
+      const chain = ['seed', 'total'];
+      const counts = { compute: 0, cached: 0, empty: 0, skipped: 3316, tier: null };
+      const apply = (seq: number, kind: string, data: Record<string, unknown>) =>
+        act(() => useRunStore.getState().apply('r1', [{ seq, time: seq, kind, run_id: 'x', data }]));
+      apply(1, 'chain_started', {
+        step: 'seed',
+        chain,
+        instances: 3322,
+        unit: 'file',
+        work: 6,
+        narrowed_by: { step: 'total', empty: 3316, unchecked: 0 },
+        members: { seed: { ...counts, cached: 6, tier: 'survey' }, total: { ...counts, compute: 6 } },
+      });
+      apply(2, 'step_started', { step: 'seed', index: 1, total: 2, instances: 3322, chain, summarized: true });
+      apply(3, 'step_started', { step: 'total', index: 2, total: 2, instances: 3322, chain, summarized: true });
+
+      const settled = () => within(nodeElement('seed')).queryByRole('img', { name: 'Cached in survey, 6 of 6 files' });
+      await waitFor(() => expect(settled()).toHaveClass('rc-run-settled'));
+      expect(nodeElement('seed').querySelector('.rc-step')).toHaveAttribute('title', 'Cached in survey, 6 of 6 files');
+      expect(nodeElement('seed').querySelector('.rc-running')).toBeNull();
+      expect(nodeElement('total').querySelector('.rc-running')).not.toBeNull();
+      expect(within(nodeElement('total')).getByTitle('6 of 3322 files have data in the window; 3316 skipped')).toHaveTextContent('6 of 3322');
+      expect(within(nodeElement('total')).getByTitle('0 of 6 files done')).toHaveTextContent('0/6');
+      expect(screen.getByLabelText('Legend')).toHaveTextContent('Nothing to compute in this run');
+      expect(transforms()).toBe(before);
+
+      apply(4, 'instance_finished', {
+        step: 'seed',
+        members: { seed: 'computed', total: 'computed' },
+        instance: 7,
+        count: 3322,
+        seconds: 1,
+        unit: 'file',
+        label: 'a.raw',
+        work: true,
+        empty: [],
+        progress: { done: 1, work_done: 1, work: 6, unchecked: 0, with_data: 1, eta_seconds: 5 },
+      });
+      await waitFor(() => expect(settled()).toBeNull());
+      expect(within(nodeElement('seed')).getByRole('img', { name: 'Running' })).toBeInTheDocument();
+      expect(within(nodeElement('seed')).getByTitle('1 of 6 files done')).toHaveTextContent('1/6');
     });
 
     it('does not render again for a batch of log events', async () => {
@@ -598,10 +654,13 @@ describe('DiagramView', () => {
     });
 
     it('says when a step is partly saved, or never saved', () => {
-      expect(eyeLook({ ...badge, onDisk: true, partly: { count: 2, of: 3 } }, null)).toEqual({
+      expect(eyeLook({ ...badge, onDisk: true, partly: { count: 2, of: 3, withData: false } }, null)).toEqual({
         title: '2 of 3 instances saved: show draws them',
         className: 'rc-eye-saved rc-eye-part',
       });
+      expect(eyeLook({ ...badge, onDisk: true, partly: { count: 4, of: 6, withData: true } }, null).title).toBe(
+        '4 of 6 files with data saved: show draws them',
+      );
       expect(eyeLook({ ...badge, onDisk: false }, 'never')).toEqual({
         title: "Never saved (checkpoint: never in the recipe), so it can't be drawn",
         className: 'rc-eye-off',

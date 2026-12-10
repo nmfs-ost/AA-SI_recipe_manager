@@ -21,3 +21,18 @@ export const LOADED_SURVEY = 'loaded from survey cache';
 
 /** A step read from the user tier. */
 export const LOADED_USER = 'loaded from user cache';
+
+/** A step of a mapped chain that no file needs; the run target may well need the chain. */
+export const CHAIN_NOT_NEEDED = 'not needed';
+
+/** The tooltip of a mapped step that no file needs. */
+export const CHAIN_NOT_NEEDED_TITLE = 'Not needed for any file in this run';
+
+/** A mapped step whose every result came out empty. */
+export const NO_DATA = 'no data';
+
+/** The tooltip of a mapped step whose every result came out empty. */
+export const NO_DATA_TITLE = 'No data: every result came out empty';
+
+/** A mapped step that loaded its results and computed only empty ones. */
+export const LOADED_ANY = 'loaded from cache';

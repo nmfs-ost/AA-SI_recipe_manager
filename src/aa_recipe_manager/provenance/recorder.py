@@ -163,6 +163,20 @@ def raw_inputs_record_is_resolved(record: dict[str, Any] | None) -> bool:
     return bool(files) and all("${" not in str(entry.get("name", "")) for entry in files)
 
 
+def instance_raw_inputs(record: dict[str, Any] | None) -> dict[str, Any] | None:
+    """A raw inputs record for the sidecar of one mapped instance.
+
+    Everything but the file list. A mapped step saves a sidecar per instance,
+    and the list can name thousands of files; the count and digest still tie
+    the instance to the run's list, which the sidecars of plain steps hold in
+    full. A record with no ``files`` is never taken for a resolved one (see
+    :func:`raw_inputs_record_is_resolved`).
+    """
+    if record is None:
+        return None
+    return {key: value for key, value in record.items() if key != "files"}
+
+
 def raw_list_source_step_ids(dag: PipelineDAG) -> tuple[str, ...]:
     """Steps whose output a tagged raw-file-list input is resolved from.
 

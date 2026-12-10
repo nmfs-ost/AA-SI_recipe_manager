@@ -69,6 +69,7 @@ function stepArtifacts(artifacts: Artifact[], note: string | null = null): StepA
     held_by: artifacts.length > 0 ? ['user'] : [],
     instances: null,
     found: artifacts.length,
+    empty: 0,
     marker: false,
     note,
     artifacts,

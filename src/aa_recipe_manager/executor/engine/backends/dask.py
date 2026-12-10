@@ -15,6 +15,7 @@ inside methods so the core package never needs it (NFR-4).
 
 from __future__ import annotations
 
+import copy
 import logging
 import math
 import os
@@ -45,6 +46,10 @@ TASK_THREADS_ENV = "AA_RECIPE_TASK_THREADS"
 
 def _dispatch(task: StepTask | ChainInstanceTask, wctx: WorkerContext) -> TaskResult:
     """Worker entry point: run the task in whatever process Dask placed it."""
+    # The context is held once per worker and handed to every task there. Each
+    # task works on its own shallow copy, so no two tasks share the checkpoint
+    # store the context memoizes.
+    wctx = copy.copy(wctx)
     # A freshly spawned worker process must not initialize Tk (mapped sinks
     # render headless). Skipped for a thread worker: that runs in the caller's
     # own process, where the environment belongs to the caller and outlives the
@@ -91,6 +96,9 @@ class DaskBackend:
         self._clients: dict[str, Any] = {}
         self._clusters: dict[str, Any] = {}
         self._external: Any = None
+        # The run context as held on each client's workers, keyed like
+        # ``_clients`` ("address" for an external cluster).
+        self._shared_wctx: dict[str, Any] = {}
         self.max_concurrency = 1
 
     @staticmethod
@@ -111,6 +119,7 @@ class DaskBackend:
         self.max_concurrency = max(1, self._slot_count(client))
 
     def close(self) -> None:
+        self._shared_wctx.clear()
         for client in self._clients.values():
             try:
                 client.close()
@@ -183,6 +192,21 @@ class DaskBackend:
         self._clients[kind] = client
         return client
 
+    def _context_for(self, kind: str, client) -> Any:
+        """The run context as a future held on the client's workers.
+
+        Passing the context itself to every ``submit`` puts a copy in every
+        task message. The context carries each step's fingerprint payload,
+        which for a folder input lists every file in the folder, and Dask
+        keeps its recent messages, so memory grew with every task of a large
+        fan-out. Scattered once, a task message holds only its key.
+        """
+        shared = self._shared_wctx.get(kind)
+        if shared is None or shared.status != "finished":
+            shared = client.scatter(self._wctx, broadcast=True, hash=False)
+            self._shared_wctx[kind] = shared
+        return shared
+
     def dashboard_link(self) -> str | None:
         """URL of the live Dask dashboard, if a local cluster is running."""
         for client in self._clients.values():
@@ -227,7 +251,8 @@ class DaskBackend:
             submit_kwargs["priority"] = dask_config["priority"]
         if dask_config.get("resources"):
             submit_kwargs["resources"] = dask_config["resources"]
-        return client.submit(_dispatch, task, self._wctx, **submit_kwargs)
+        wctx = self._context_for(kind, client)
+        return client.submit(_dispatch, task, wctx, **submit_kwargs)
 
     def _target_kind(self, dask_config: dict[str, Any]) -> str:
         step_scheduler = dask_config.get("scheduler")

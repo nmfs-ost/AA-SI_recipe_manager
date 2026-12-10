@@ -460,3 +460,108 @@ def test_cached_run_loads_the_pruned_source_step(tmp_path):
 
     assert record is not None and record.count == 2
     assert _with_cached_raw_list_sources(dag, {}, None) == {}
+
+
+# ---------------------------------------------------------------------------
+# Sidecars of mapped instances carry the record without its file list
+# ---------------------------------------------------------------------------
+
+_SLIM_RECIPE = """
+recipe:
+  name: slim_sidecars
+  version: "1.0"
+  description: a reader mapped over a file list
+  author: t
+  schema_version: "1"
+inputs:
+  files:
+    type: list
+steps:
+  - id: catalogue
+    op: custom
+    params:
+      windows: ${inputs.files}
+    custom_spec:
+      description: the file list
+      callable_path: _stage9_helpers.windows_of
+      params:
+        windows: {type: list}
+      outputs:
+        items: {type: list}
+      output_map: {items: __return__}
+      dependency: {name: pytest, version: ">=7.0", source: pypi}
+  - id: read
+    op: custom
+    map_over: ${catalogue.items}
+    checkpoint: always
+    inputs:
+      values:
+        - ${_item}
+    custom_spec:
+      description: one file
+      callable_path: _stage9_helpers.count_items
+      inputs:
+        values: {type: list, provenance_role: raw_file_list}
+      outputs:
+        n: {type: int}
+      output_map: {n: __return__}
+      dependency: {name: pytest, version: ">=7.0", source: pypi}
+  - id: total
+    op: custom
+    collect: ${read.n}
+    checkpoint: always
+    inputs:
+      values: ${read.n}
+    custom_spec:
+      description: fan in
+      callable_path: _stage9_helpers.sum_present
+      inputs:
+        values: {type: int, many: true}
+      outputs:
+        n: {type: int}
+      output_map: {n: __return__}
+      dependency: {name: pytest, version: ">=7.0", source: pypi}
+"""
+
+
+def test_instance_raw_inputs_drops_only_the_file_list():
+    from aa_recipe_manager.provenance.recorder import (
+        instance_raw_inputs,
+        raw_inputs_record_is_resolved,
+    )
+
+    record = {"files": [{"name": "a.raw", "size": 5}], "count": 1, "digest": "d"}
+    slim = instance_raw_inputs(record)
+
+    assert slim == {"count": 1, "digest": "d"}
+    assert record["files"], "the run's record is left whole"
+    assert not raw_inputs_record_is_resolved(slim)
+    assert instance_raw_inputs(None) is None
+
+
+def test_a_mapped_instance_sidecar_has_no_file_list(tmp_path):
+    from aa_recipe_manager import api
+
+    paths = _write_raw_files(tmp_path)
+    recipe = tmp_path / "recipe.yaml"
+    recipe.write_text(_SLIM_RECIPE, encoding="utf-8")
+    cache = tmp_path / "cache"
+
+    result = api.execute(
+        recipe,
+        inputs={"files": paths},
+        user_cache_dir=str(cache),
+        outputs_dir=str(tmp_path / "out"),
+        temp_dir=str(tmp_path / "tmp"),
+    )
+
+    assert result.provenance.raw_inputs.count == 2
+    metas = [json.loads(p.read_text()) for p in cache.glob("*/*/meta.json")]
+    instances = [m for m in metas if m["step_id"] == "read"]
+    assert len(instances) == 2
+    for meta in instances:
+        assert "files" not in meta["raw_inputs"]
+        assert meta["raw_inputs"]["count"] == 2
+        assert meta["raw_inputs"]["digest"] == result.provenance.raw_inputs.digest
+    (total,) = [m for m in metas if m["step_id"] == "total"]
+    assert [f["name"] for f in total["raw_inputs"]["files"]] == ["a.raw", "b.raw"]

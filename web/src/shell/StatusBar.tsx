@@ -4,10 +4,10 @@ import { useCurrentSession, useHealth, useOpeningRecipe, useRuns } from '../api/
 import { EditingError, Notice } from '../editing/Notice';
 import { useEditingStore } from '../editing/store';
 import { keptCount } from '../editing/useDiskSync';
-import { failedSteps, runProgress, type RunState } from '../runs/reducer';
+import { failedSteps, runProgress, type ChainRunState, type RunState } from '../runs/reducer';
 import { useRunStore } from '../runs/store';
 import { useSessionStore } from '../state/session';
-import { firstSentence, plural, secondsText } from '../text';
+import { firstSentence, plural, roughTime, secondsText } from '../text';
 import { useDocsUrl } from './links';
 
 /** "2 errors, 1 warning", or "valid" when there are no problems. */
@@ -26,7 +26,7 @@ export const CANCELLING_TEXT = 'cancelling: waiting for the current step to stop
 /** "cancelling: waiting for slow to finish", naming the steps running, else CANCELLING_TEXT. */
 export function cancellingText(run: RunState): string {
   const running = Object.entries(run.steps)
-    .filter(([, step]) => step.status === 'running')
+    .filter(([, step]) => step.status === 'running' && !step.settled)
     .sort(([, a], [, b]) => a.index - b.index)
     .map(([id]) => id);
   if (running.length === 0) return CANCELLING_TEXT;
@@ -35,10 +35,45 @@ export function cancellingText(run: RunState): string {
 }
 
 /**
- * A run's state in a few words: "running 12/37", "completed in 77 s",
- * "failed at x", "cancelling: ...", "cancelled". A run that ended without a
- * failed step shows the first sentence of its message (the server writes one
- * for a run process that stopped on its own); runStatusTitle has all of it.
+ * How far a mapped chain is: "2 of 6 files done, about 5 min left", or while
+ * its time window has files to check "checking files: 500 of 3322, 2 with
+ * data so far". '' for a chain that is over or has nothing to compute. The
+ * count is of finished files, so it reads the same when several run at once.
+ */
+export function chainText({ started, progress }: ChainRunState): string {
+  if (!started || progress?.done === started.instances) return '';
+  const { instances, unit } = started;
+  if (progress ? progress.unchecked : started.narrowed_by?.unchecked) {
+    const found = progress && progress.with_data !== null ? `, ${progress.with_data} with data so far` : '';
+    return `checking ${unit}s: ${progress?.done ?? 0} of ${instances}${found}`;
+  }
+  const work = progress?.work ?? started.work;
+  if (!work) return '';
+  const eta = progress?.eta_seconds;
+  return `${progress?.work_done ?? 0} of ${plural(work, unit)} done${eta ? `, about ${roughTime(eta)} left` : ''}`;
+}
+
+/**
+ * How far a chain with nothing to compute is through its saved and empty
+ * results: "checking cache: 1200 of 3322 files"; '' for one that is over.
+ */
+export function cacheCheckText({ started, progress }: ChainRunState): string {
+  if (!started || progress?.done === started.instances) return '';
+  return `checking cache: ${progress?.done ?? 0} of ${plural(started.instances, started.unit)}`;
+}
+
+/** The first open chain with something to compute, else the first that only checks the cache. */
+function openChainText(run: RunState): string | undefined {
+  const chains = Object.values(run.chains);
+  return chains.map(chainText).find(Boolean) ?? chains.map(cacheCheckText).find(Boolean);
+}
+
+/**
+ * A run's state in a few words: "running 12/37" with how far its open chain
+ * is (openChainText), "completed in 77 s", "failed at x", "cancelling: ...",
+ * "cancelled". A run that ended without a failed step shows the first sentence
+ * of its message (the server writes one for a run process that stopped on its
+ * own); runStatusTitle has all of it.
  */
 export function runStatusText(run: RunState, cancelling: boolean): string {
   const finished = run.finished;
@@ -46,7 +81,8 @@ export function runStatusText(run: RunState, cancelling: boolean): string {
     if (cancelling) return cancellingText(run);
     if (run.status === 'pending') return 'starting';
     const { done, total } = runProgress(run);
-    return `running ${done}/${total}`;
+    const chain = openChainText(run);
+    return `running ${done}/${total}${chain ? `, ${chain}` : ''}`;
   }
   switch (finished.status) {
     case 'completed':

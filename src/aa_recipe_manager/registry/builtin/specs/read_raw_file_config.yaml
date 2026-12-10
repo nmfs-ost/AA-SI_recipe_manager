@@ -51,19 +51,21 @@ params:
     required: false
     description: >
       Most leading bytes of a remote EK60 or EK80 file to read instead of the
-      whole file, in bytes. Unset reads whole files. Around 1 MiB suits EK60;
-      FM EK80 needs tens of MiB. Too low only costs a whole-file read.
+      whole file, in bytes. Unset reads whole files. Around 1 MiB suits EK60
+      and most EK80 files. Too low only costs a whole-file read.
     notes: >
-      The scan starts at min(8 MiB, this) and doubles up to this cap, stopping
-      as soon as the configuration settles every channel, so a file that
-      settles early pays only the small read and the local prefix grows in
-      place rather than being re-read from zero. Size it for the deepest
-      configuration in the survey. Local files and verify_start_time always get
+      The scan starts at min(1 MiB, this) and doubles up to this cap, stopping
+      as soon as the configuration settles, so a file that settles early pays
+      only the small read and the local prefix grows in place rather than
+      being re-read from zero. Local files and verify_start_time always get
       the whole-file read.
 
-      EK80 CW files settle within a fraction of a MiB; FM files sit behind much
-      larger RAW3 payloads and scale with file size, so a survey of about
-      1 GiB FM files needs a cap in the tens of MiB.
+      An EK80 file settles once its InitialParameter record and first ping
+      are read, which is within the first MiB on the surveys checked (HB2407,
+      RL2307, RL2604). A channel that never pings in the file is reported with
+      the settings from that record. A file without the record waits for a
+      ping from every channel: FM files then sit behind much larger RAW3
+      payloads and need a cap in the tens of MiB.
 
       EK60 settles far earlier, and the cap doubles as the starting read, so
       1 MiB turns a cruise-wide scan into one small read per file. Measured on

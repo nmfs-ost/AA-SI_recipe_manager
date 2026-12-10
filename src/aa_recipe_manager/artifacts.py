@@ -91,8 +91,10 @@ class StepArtifacts:
             every instance.
         instances: The expected instance count of a fanned out step, or None
             when it is not known (a plain step, or an uncached fan out source).
-        found: Entries found: one per instance with a sidecar, or one for a
-            plain step or a marker.
+        found: Entries found: one per instance with a sidecar or recorded as
+            empty, or one for a plain step or a marker.
+        empty: How many of ``found`` are instances the empty instance index
+            records. They hold nothing, so they have no artifact record.
         marker: Whether a side effect step's marker is held.
         note: Why nothing could be looked up, when that is the case.
         artifacts: One record per output of each entry found, in instance
@@ -106,6 +108,7 @@ class StepArtifacts:
     held_by: list[str] = field(default_factory=list)
     instances: int | None = None
     found: int = 0
+    empty: int = 0
     marker: bool = False
     note: str | None = None
     artifacts: list[ArtifactInfo] = field(default_factory=list)
@@ -122,6 +125,8 @@ class StepArtifacts:
         head.append(f"held by: {', '.join(self.held_by) or 'none'}")
         if self.fanned_out and self.instances is not None:
             head.append(f"{self.found} of {self.instances} instances found")
+            if self.empty:
+                head.append(f"{self.empty} empty")
         elif self.marker:
             head.append("marker")
         if self.note:
@@ -396,22 +401,27 @@ def _find_instances(
         step_id, result.step_hash, discriminators
     )
     result.held_by = [t for t in probe.tiers if all(held[t])]
+    recorded = probe.recorded[step_id]
 
-    def read(i: int) -> tuple[str, CheckpointManager, _StepCacheMeta] | None:
+    def read(i: int) -> tuple[str, CheckpointManager, _StepCacheMeta] | bool:
+        """The entry of instance i, True when it is recorded as empty, or False."""
         for tier in store.read_order:
-            if not held[tier][i]:
+            if not held[tier][i] or recorded[tier][i]:
                 continue
             manager = store.manager(tier)
             meta = manager.read_meta(step_id, instance_hashes[i])
             if meta is not None:
                 return tier, manager, meta
-        return None
+        return any(marks[i] for marks in recorded.values())
 
     for i, hit in enumerate(probe.map(read, list(range(n)))):
-        if hit is None:
+        if hit is False:
+            continue
+        result.found += 1
+        if hit is True:
+            result.empty += 1
             continue
         tier, manager, meta = hit
-        result.found += 1
         item = discriminators[i].get("item")
         result.artifacts.extend(_records(manager, meta, tier, i, item))
 

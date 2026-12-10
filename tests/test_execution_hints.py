@@ -67,6 +67,11 @@ def test_chain_merges_members_and_warns_on_conflict():
         merged = resolve_unit_dask_config(dag, unit)
     # Later member wins.
     assert merged == {"scheduler": "processes"}
+    # A member that will not run, as one loaded from the cache, has no say.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert resolve_unit_dask_config(dag, unit, {"read"}) == {"scheduler": "threads"}
+        assert resolve_unit_dask_config(dag, unit, set()) == {}
 
 
 def test_inline_backend_ignores_execution_blocks():

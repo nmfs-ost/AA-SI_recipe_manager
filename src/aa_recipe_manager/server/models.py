@@ -559,6 +559,8 @@ class StepPreviewModel(BaseModel):
     fanned_out: bool
     instances: int | None
     instances_held: dict[str, int]
+    instances_empty: int = 0
+    instances_held_data: dict[str, int] = {}
     note: str | None
 
 
@@ -601,6 +603,7 @@ class StepArtifactsResponse(BaseModel):
     held_by: list[str]
     instances: int | None
     found: int
+    empty: int = 0
     marker: bool
     note: str | None
     artifacts: list[ArtifactModel]
@@ -616,6 +619,13 @@ class ArtifactJsonResponse(BaseModel):
 
 
 class LogEntry(BaseModel):
+    """One entry of a run's log.
+
+    ``chain``, ``instance`` and ``label`` name the mapped chain instance (the
+    file) an entry came from. ``steps`` lists the steps a line about a whole
+    chain or file covers, whose ``step`` is then null.
+    """
+
     seq: int
     time: float
     step: str | None
@@ -623,6 +633,9 @@ class LogEntry(BaseModel):
     text: str
     buffered: bool
     instance: Any = None
+    chain: str | None = None
+    label: str | None = None
+    steps: list[str] | None = None
 
 
 class LogResponse(BaseModel):

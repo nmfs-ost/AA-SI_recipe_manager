@@ -136,6 +136,8 @@ function stepAt(step: string, overrides: Partial<StepPreview> = {}): StepPreview
     held_by: [],
     instances: null,
     instances_held: {},
+    instances_empty: 0,
+    instances_held_data: {},
     fanned_out: false,
     planned: 'compute',
     tier: null,
@@ -168,8 +170,8 @@ describe('layer freshness', () => {
 
   it('is partial for a fanned out step held for some files only, at the drawn hash too', () => {
     const mapped = { fanned_out: true, instances: 3, instances_held: { user: 2 } };
-    expect(state(stepAt('a', mapped))).toEqual({ state: 'partial', held: 2, of: 3 });
-    expect(state(stepAt('a', mapped), computed(['a'], 'r1'))).toEqual({ state: 'partial', held: 2, of: 3 });
+    expect(state(stepAt('a', mapped))).toEqual({ state: 'partial', held: 2, of: 3, withData: false });
+    expect(state(stepAt('a', mapped), computed(['a'], 'r1'))).toEqual({ state: 'partial', held: 2, of: 3, withData: false });
   });
 
   it('is available when a tier holds another hash than the drawn one, as after a value is changed back', () => {
@@ -183,7 +185,7 @@ describe('layer freshness', () => {
 
   it('is partial for a fanned out step held for some files only, and available once all are', () => {
     const mapped = { step_hash: 'h2', fanned_out: true, instances: 3 };
-    expect(state(stepAt('a', { ...mapped, instances_held: { user: 2, survey: 0 } }))).toEqual({ state: 'partial', held: 2, of: 3 });
+    expect(state(stepAt('a', { ...mapped, instances_held: { user: 2, survey: 0 } }))).toEqual({ state: 'partial', held: 2, of: 3, withData: false });
     expect(state(stepAt('a', { ...mapped, instances_held: { user: 0 } }))).toEqual({ state: 'not_computed' });
     expect(state(stepAt('a', { ...mapped, held_by: ['user'], instances_held: { user: 3 } }))).toEqual({ state: 'available' });
   });
@@ -268,6 +270,10 @@ describe('what a finished run computed', () => {
   it('reads what a finished run computed, and which run it was', () => {
     expect(computedSteps(initialRunState('r1'))).toBeNull();
     expect(computedSteps(finishedRun())).toEqual({ steps: new Set(['a', 'c']), runId: 'r1' });
+    const empty = finishedRun();
+    const instances = { count: 6, done: 6, computed: 4, emptyComputed: 4, cached: 2, skipped: 0 };
+    const steps = { ...empty.steps, a: { ...empty.steps.a, instances } };
+    expect(computedSteps({ ...empty, steps })?.steps).toEqual(new Set(['c']));
   });
 
   it('leaves out a step the start preview says the run kept in memory only', () => {
@@ -473,7 +479,7 @@ describe('row actions', () => {
     expect(row('error', { state: 'current' })).toBe('refresh');
     expect(row('shown', { state: 'not_computed' })).toBe('run');
     expect(row('error', { state: 'not_computed' })).toBe('run');
-    expect(row('shown', { state: 'partial', held: 1, of: 3 })).toBe('run');
+    expect(row('shown', { state: 'partial', held: 1, of: 3, withData: false })).toBe('run');
   });
 });
 

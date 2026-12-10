@@ -260,6 +260,15 @@ describe('show', () => {
     mockApi({ [SV]: nothing });
     await store().show(SID, 'sv');
     expect(store().message).toBe('sv has no echogram to draw (out: pickle is not drawable).');
+
+    const empty = structuredClone(svMapped) as unknown as StepArtifacts;
+    Object.assign(empty, { found: 3, empty: 3, artifacts: [] });
+    empty.echogram = { available: true, reason: null, resolution: null };
+    mockApi({ [SV]: empty });
+    await store().show(SID, 'sv');
+    expect(store().message).toBe(
+      'sv has nothing to draw: all 3 of its files are empty, as when a time window misses them.',
+    );
   });
 
   it('says why a lookup failed', async () => {
@@ -403,7 +412,7 @@ describe('a drawn layer', () => {
   it('says how many files of a mapped step hold the new hash', async () => {
     await shown();
     store().track(SID, svPreview('edited', [], { user: 1, survey: 0 }), null);
-    expect(layer(SV_ID)?.freshness).toEqual({ state: 'partial', held: 1, of: 3 });
+    expect(layer(SV_ID)?.freshness).toEqual({ state: 'partial', held: 1, of: 3, withData: false });
     store().track(SID, null, null);
     expect(layer(SV_ID)?.freshness).toEqual({ state: 'unknown' });
   });

@@ -167,6 +167,8 @@ export function previewStep(id: string, overrides: Partial<StepPreview> = {}): S
     fanned_out: false,
     instances: null,
     instances_held: {},
+    instances_empty: 0,
+    instances_held_data: {},
     note: null,
     ...overrides,
   };

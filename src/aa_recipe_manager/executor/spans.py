@@ -205,7 +205,11 @@ def _write_index(
         indent=1,
         sort_keys=True,
     )
-    target = span_index_location(root, step_id, step_hash)
+    write_index_file(span_index_location(root, step_id, step_hash), payload)
+
+
+def write_index_file(target: StorageLocation, payload: str) -> None:
+    """Write an index file whole: through a rename locally, one object remotely."""
     target.parent.mkdir()
     if target.is_local:
         path = Path(target.url)

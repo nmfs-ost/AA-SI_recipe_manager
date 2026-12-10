@@ -1,0 +1,55 @@
+op: convert_float_precision
+cache_key: convert_float_precision  # pinned cache identity - keep stable across op renames
+description: >
+  Convert the per-sample variables of an Sv Dataset (Sv, echo_range, depth) to
+  32-bit floats, so a checkpoint of it takes less than half the space.
+notes: >
+  echopype computes Sv in 64-bit floats, whose last digits are calibration
+  arithmetic and barely compress. On a full HB2407 file the saved Sv went from
+  359 to 166 MiB. Sv changed by less than 0.00001 dB, against power steps of
+  about 0.012 dB in an EK80 raw file, and depth by 0.015 mm.
+
+  Place it just before the checkpointed step. Every step that reads the
+  checkpoint then gets the same values, whether the run is fresh or resumed.
+
+  A sample lying on a bin edge can round into the next bin. In a small MVBS
+  cell that one sample can move the mean: the largest change in 2 m by 2 s
+  cells of that file was 0.9 dB, with at least 99.9% of cells within 0.00001
+  dB.
+
+  Adding this step changes the hash of the steps after it, so a survey cache
+  built without it is recomputed.
+category: preprocessing
+inputs:
+  ds_Sv:
+    type: Dataset
+    description: >
+      Sv Dataset to convert. Every floating point variable with a range_sample
+      dimension is converted and the rest are left as they are.
+    expected_variables:
+      - Sv
+outputs:
+  ds_Sv:
+    type: Dataset
+    description: The same Dataset with its per-sample variables in the new type.
+    expected_variables:
+      - Sv
+params:
+  dtype:
+    type: str
+    description: >
+      Type to convert to, "float32" or "float64". Converting back to float64
+      does not restore the digits dropped by float32.
+    required: false
+    default: "float32"
+implementations:
+  - key: default
+    callable_path: aa_si_utils.utils.convert_float_precision
+    default: true
+    dependency:
+      name: aa-si-utils
+      version: ">=0.1.0"
+      source: git
+      url: https://github.com/BLayman-NOAA/AA-SI_Utils.git
+    output_map:
+      ds_Sv: __return__

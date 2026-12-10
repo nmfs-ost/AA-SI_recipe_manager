@@ -27,10 +27,18 @@ from aa_recipe_manager.executor.checkpoint import (
 )
 from aa_recipe_manager.executor.engine.context import build_run_context
 from aa_recipe_manager.executor.engine.tasks import (
+    certainly_empty,
     instance_cache_readable,
+    precheck_inputs,
     running_readers,
     skippable_members,
 )
+from aa_recipe_manager.executor.invocation import (
+    _ElementContext,
+    import_callable,
+    param_kwargs,
+)
+from aa_recipe_manager.executor.spans import read_span_index
 from aa_recipe_manager.executor.tiered import SURVEY_TIER, USER_TIER, probe_map
 from aa_recipe_manager.parallel import (
     choose_instance_address,
@@ -94,6 +102,11 @@ class StepPreview:
         fanned_out: True for a mapped or swept step.
         instances: Instance count of a fanned out step, when known.
         instances_held: Tier to the number of instances it holds.
+        instances_empty: Instances of a fanned out step known to hold no data:
+            recorded in an empty instance index, or outside a time window by
+            the span index.
+        instances_held_data: Tier to the number of instances it holds that
+            are not known to be empty.
         note: A short explanation, when there is one.
     """
 
@@ -108,6 +121,8 @@ class StepPreview:
     fanned_out: bool = False
     instances: int | None = None
     instances_held: dict[str, int] = field(default_factory=dict)
+    instances_empty: int = 0
+    instances_held_data: dict[str, int] = field(default_factory=dict)
     note: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -124,6 +139,8 @@ class StepPreview:
             "fanned_out": self.fanned_out,
             "instances": self.instances,
             "instances_held": dict(self.instances_held),
+            "instances_empty": self.instances_empty,
+            "instances_held_data": dict(self.instances_held_data),
             "note": self.note,
         }
 
@@ -337,7 +354,14 @@ def plan_preview(
         if members:
             previews.update(
                 _chain_previews(
-                    dag, chain.source_ref, members, plan, hashes, forced, probe
+                    dag,
+                    chain.source_ref,
+                    members,
+                    plan,
+                    hashes,
+                    forced,
+                    probe,
+                    ctx.input_values,
                 )
             )
     if only:
@@ -492,6 +516,9 @@ class Prober:
         self.remote = store is not None and any(
             not store.manager(tier).location.is_local for tier in self.tiers
         )
+        #: Per step and tier, the instances the tier's empty instance index
+        #: holds and no entry does, as :meth:`instance_addresses` found them.
+        self.recorded: dict[str, dict[str, list[bool]]] = {}
 
     def map(self, fn: Callable[[Any], Any], items: list[Any]) -> list[Any]:
         return probe_map(fn, items, self.remote)
@@ -552,6 +579,9 @@ class Prober:
     ) -> tuple[list[str], dict[str, list[bool]], bool]:
         """Each instance's address, and what :meth:`instances_held` says of it.
 
+        An instance a tier's empty instance index records counts as held by
+        that tier (see ``executor/empties.py``); ``self.recorded`` says which.
+
         An instance no tier holds at the address derived from ``base_hash``
         takes the one derived from the step's earlier-rule hash when a tier
         holds that and no run recorded it at another hash (see
@@ -564,6 +594,12 @@ class Prober:
         """
         addresses = [derive_instance_hash(base_hash, d) for d in discriminators]
         held, listed = self.instances_held(step_id, addresses)
+        marks = {tier: [False] * len(addresses) for tier in self.tiers}
+        self.recorded[step_id] = marks
+        for tier, empty in self.store.empty_instances(step_id, base_hash).items():
+            for i, address in enumerate(addresses):
+                if tier in held and address in empty and not held[tier][i]:
+                    held[tier][i] = marks[tier][i] = True
         legacy_base = self.store.legacy_hashes.get(step_id)
         missing = [
             i
@@ -595,19 +631,10 @@ def map_source_items(
     parsed = parse_ref(source_ref)
     if parsed is None or store is None:
         return None
-    src_id, src_out = parsed
-    node = dag.nodes.get(src_id)
-    if node is None or node.is_mapped or node.is_swept:
+    try:
+        value = _saved_json(dag, store, *parsed)
+    except KeyError:
         return None
-    holding = store.tiers_holding(src_id)
-    if not holding:
-        return None
-    manager = store.manager(holding[0])
-    meta = manager.read_meta(src_id)
-    entry = (meta.outputs if meta is not None else {}).get(src_out)
-    if entry is None or entry.get("format") != "json":
-        return None
-    value = manager.load(src_id)[src_out]
     return value if isinstance(value, list) else [value]
 
 
@@ -616,16 +643,16 @@ def source_label(source_ref: str) -> str:
     return (parse_ref(source_ref) or (source_ref,))[0]
 
 
-def chain_discriminators(
+def chain_instances(
     dag: PipelineDAG,
     source_ref: str | None,
     members: list[str],
     store: TieredCheckpointStore | None,
-) -> list[dict[str, Any]] | None:
-    """Each instance's discriminator for one mapped or swept chain, in order.
+) -> list[tuple[Any, dict[str, Any] | None]] | None:
+    """Each instance's ``(item, sweep combination)`` for one chain, in order.
 
     Built as the run builds them: one per mapped item, times one per sweep
-    combination of the chain's swept member.
+    combination of the chain's swept member. The item is None for a sweep.
 
     Args:
         dag: The pipeline.
@@ -634,7 +661,7 @@ def chain_discriminators(
         store: The cache tiers the fan out source is read from.
 
     Returns:
-        The discriminators, or None when the fan out source is not cached.
+        The instances, or None when the fan out source is not cached.
     """
     if source_ref is not None:
         items = map_source_items(dag, source_ref, store)
@@ -646,18 +673,160 @@ def chain_discriminators(
     combos: list[dict[str, Any] | None] = (
         list(expand_sweep(swept[0].sweep_declaration)) if swept else [None]
     )
+    return [(item, combo) for item in items for combo in combos]
 
-    discriminators = []
-    for item in items:
-        for combo in combos:
-            kwargs: dict[str, Any] = {
-                "index": len(discriminators),
-                "param_overrides": combo,
-            }
-            if source_ref is not None:
-                kwargs["item"] = item
-            discriminators.append(instance_discriminator(**kwargs))
-    return discriminators
+
+def chain_discriminators(
+    dag: PipelineDAG,
+    source_ref: str | None,
+    members: list[str],
+    store: TieredCheckpointStore | None,
+) -> list[dict[str, Any]] | None:
+    """Each instance's discriminator for one mapped or swept chain, in order.
+
+    See :func:`chain_instances`; None when the fan out source is not cached.
+    """
+    instances = chain_instances(dag, source_ref, members, store)
+    if instances is None:
+        return None
+    return [
+        _discriminator(index, item, combo, source_ref is not None)
+        for index, (item, combo) in enumerate(instances)
+    ]
+
+
+def _discriminator(
+    index: int, item: Any, combo: dict[str, Any] | None, mapped: bool
+) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {"index": index, "param_overrides": combo}
+    if mapped:
+        kwargs["item"] = item
+    return instance_discriminator(**kwargs)
+
+
+class _SavedReads:
+    """Saved JSON outputs of plain steps, as a span precheck's params read them.
+
+    A preview runs nothing, so a param that references another step resolves
+    only when that step's output is a saved JSON value; anything else raises
+    KeyError, and the precheck is not asked.
+    """
+
+    def __init__(self, dag: PipelineDAG, store: TieredCheckpointStore) -> None:
+        self._dag = dag
+        self._store = store
+        self._values: dict[tuple[str, str], Any] = {}
+
+    def has_step(self, step_id: str) -> bool:
+        return step_id in self._dag.nodes
+
+    def get(self, step_id: str, output_name: str) -> Any:
+        key = (step_id, output_name)
+        if key not in self._values:
+            try:
+                self._values[key] = _saved_json(
+                    self._dag, self._store, step_id, output_name
+                )
+            except Exception as exc:
+                self._values[key] = KeyError(f"{step_id}.{output_name}: {exc}")
+        value = self._values[key]
+        if isinstance(value, KeyError):
+            raise value
+        return value
+
+    def step_outputs(self, step_id: str) -> dict[str, Any]:
+        raise KeyError(step_id)
+
+
+def _saved_json(
+    dag: PipelineDAG, store: TieredCheckpointStore, step_id: str, output: str
+) -> Any:
+    """A plain step's saved JSON output; KeyError when there is none."""
+    node = dag.nodes.get(step_id)
+    if node is None or node.is_mapped or node.is_swept:
+        raise KeyError(step_id)
+    holding = store.tiers_holding(step_id)
+    if not holding:
+        raise KeyError(step_id)
+    manager = store.manager(holding[0])
+    meta = manager.read_meta(step_id)
+    entry = (meta.outputs if meta is not None else {}).get(output)
+    if entry is None or entry.get("format") != "json":
+        raise KeyError(f"{step_id}.{output}")
+    return manager.load(step_id)[output]
+
+
+def _outside_windows(
+    dag: PipelineDAG,
+    members: list[str],
+    instances: list[tuple[Any, dict[str, Any] | None]],
+    addresses: dict[str, list[str]],
+    held: dict[str, dict[str, list[bool]]],
+    hashes: dict[str, str],
+    forced: set[str],
+    store: TieredCheckpointStore,
+    input_values: dict[str, Any],
+) -> list[set[str]]:
+    """Per instance, the members the span index shows to be empty.
+
+    The run's span precheck (``PipelineRunner._with_span_index``), asked of
+    the span the index records for the checkpoint a read of the input would
+    find. Any doubt leaves the instance out.
+    """
+    found: list[set[str]] = [set() for _ in instances]
+    reads = _SavedReads(dag, store)
+    for mid, (source, output) in precheck_inputs(members, dag).items():
+        if mid in forced or source in forced or source not in addresses:
+            continue
+        path = dag.nodes[mid].implementation.span_precheck.callable_path
+        try:
+            precheck = import_callable(path)
+        except Exception:
+            continue
+        spans = {
+            tier: read_span_index(store.manager(tier).location, source, hashes[source])
+            for tier in store.read_order
+        }
+        for i, (item, combo) in enumerate(instances):
+            tier = next((t for t in store.read_order if held[source][t][i]), None)
+            entry = spans[tier].get(addresses[source][i]) if tier else None
+            span = entry.get(output) if isinstance(entry, dict) else None
+            if not isinstance(span, dict):
+                continue
+            try:
+                context = _ElementContext(reads, item=item)
+                kwargs = param_kwargs(dag.nodes[mid], context, input_values, combo)
+                if precheck(span, **kwargs) is True:
+                    found[i].add(mid)
+            except Exception:
+                continue
+    return found
+
+
+def _known_empty(
+    dag: PipelineDAG,
+    members: list[str],
+    recorded: dict[str, dict[str, list[bool]]],
+    outside: list[set[str]],
+) -> list[set[str]]:
+    """Per instance, the members known to hold no data.
+
+    Members an empty instance index records and members outside a time window,
+    and every member that reads one of them as its data
+    (:func:`certainly_empty`).
+    """
+    known: dict[frozenset[str], set[str]] = {}
+    result = []
+    for i, window in enumerate(outside):
+        seeds = set(window)
+        for mid in members:
+            if any(marks[i] for marks in recorded.get(mid, {}).values()):
+                seeds.add(mid)
+        key = frozenset(seeds)
+        if key not in known:
+            known[key] = certainly_empty(members, dag, key)
+        result.append(known[key])
+    return result
 
 
 # Former private names, kept for existing imports.
@@ -673,6 +842,7 @@ def _chain_previews(
     hashes: dict[str, str],
     forced: set[str],
     probe: Prober,
+    input_values: dict[str, Any],
 ) -> dict[str, StepPreview]:
     """Predict the members of one mapped or swept chain, instance by instance.
 
@@ -696,8 +866,8 @@ def _chain_previews(
             )
             for mid in members
         }
-    discriminators = chain_discriminators(dag, source_ref, members, store)
-    if discriminators is None:
+    instances = chain_instances(dag, source_ref, members, store)
+    if instances is None:
         src = source_label(source_ref)
         return {
             mid: StepPreview(
@@ -709,21 +879,30 @@ def _chain_previews(
             )
             for mid in members
         }
-    n = len(discriminators)
+    n = len(instances)
+    discriminators = [
+        _discriminator(index, item, combo, source_ref is not None)
+        for index, (item, combo) in enumerate(instances)
+    ]
 
     # held[mid][tier][i]: whether ``tier`` holds instance i of ``mid``.
     held: dict[str, dict[str, list[bool]]] = {}
+    addresses: dict[str, list[str]] = {}
     listed: set[str] = set()
     for mid in members:
         node = dag.nodes[mid]
         if not instance_cache_readable(node, hashes.get(mid)):
             held[mid] = {tier: [False] * n for tier in probe.tiers}
             continue
-        _, held[mid], was_listed = probe.instance_addresses(
+        addresses[mid], held[mid], was_listed = probe.instance_addresses(
             mid, hashes[mid], discriminators
         )
         if was_listed:
             listed.add(mid)
+    outside = _outside_windows(
+        dag, members, instances, addresses, held, hashes, forced, store, input_values
+    )
+    empty = _known_empty(dag, members, probe.recorded, outside)
 
     read_order = store.read_order
     read_outside = running_readers(active, dag, plan.must_run)
@@ -770,6 +949,7 @@ def _chain_previews(
                 note = f"{hits} of {n} instances cached"
         if mid in listed:
             note = "; ".join(filter(None, [note, "predicted from the cache listing"]))
+        with_data = [i for i in range(n) if mid not in empty[i]]
         previews[mid] = StepPreview(
             step_id=mid,
             step_hash=hashes.get(mid, ""),
@@ -778,6 +958,10 @@ def _chain_previews(
             tier=tier,
             instances=n,
             instances_held=counts,
+            instances_empty=n - len(with_data),
+            instances_held_data={
+                t: sum(held[mid][t][i] for i in with_data) for t in probe.tiers
+            },
             note=note,
         )
     return previews

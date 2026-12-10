@@ -10,14 +10,20 @@ import os
 import sys
 import time
 import traceback
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import click
 
 from aa_recipe_manager import api, config
-from aa_recipe_manager.events import CancelFileWatcher, CancelToken, JsonlEventSink
+from aa_recipe_manager.events import (
+    CancelFileWatcher,
+    CancelToken,
+    JsonlEventSink,
+    chain_lines,
+    instance_line,
+)
 from aa_recipe_manager.exceptions import (
     AmbiguousImplementationError,
     ArtifactNotFound,
@@ -979,14 +985,47 @@ class _CLIProgress:
     outcome cannot be appended to its start line — every line names the step it
     belongs to, and the elapsed time is never ambiguous.
 
+    A mapped chain is summarized as it starts. Its members then print no start
+    line, and no finish line when they computed nothing, as the summary said.
+
     Args:
         err: Print to stderr, which keeps stdout free for an event stream.
     """
 
+    #: A chain prints a line for each finished file up to this many files
+    #: with work, so a whole survey does not print thousands.
+    MAX_INSTANCE_LINES = 20
+
     def __init__(self, err: bool = False) -> None:
         self._err = err
+        # Chain members whose start, and whose finish, the summary covers.
+        self._quiet_starts: set[str] = set()
+        self._quiet_ends: set[str] = set()
+        self._listed_chains: set[str] = set()
+
+    def on_chain_start(self, data: Mapping[str, Any]) -> None:
+        for line in chain_lines(data):
+            _echo_now(line, err=self._err)
+        members = data["members"]
+        self._quiet_starts.update(members)
+        self._quiet_ends.difference_update(members)
+        self._quiet_ends.update(m for m in members if not members[m]["compute"])
+        self._listed_chains.discard(data["step"])
+        if data["work"] <= self.MAX_INSTANCE_LINES:
+            self._listed_chains.add(data["step"])
+
+    def on_instance_end(self, data: Mapping[str, Any]) -> None:
+        line = instance_line(data)
+        if line is None or data["step"] not in self._listed_chains:
+            return
+        # More instances than forecast can turn out to have work.
+        if data["progress"]["work_done"] <= self.MAX_INSTANCE_LINES:
+            _echo_now(line, err=self._err)
 
     def on_step_start(self, step_id: str, index: int, total: int) -> None:
+        if step_id in self._quiet_starts:
+            self._quiet_starts.remove(step_id)
+            return
         _echo_now(f"[{index}/{total}] {step_id} ... start", err=self._err)
 
     def on_step_end(
@@ -1000,6 +1039,9 @@ class _CLIProgress:
         error: BaseException | None = None,
         instance_seconds: Sequence[float] = (),
     ) -> None:
+        if error is None and skipped and step_id in self._quiet_ends:
+            self._quiet_ends.remove(step_id)
+            return
         if error is not None:
             status = "FAILED"
         elif skipped:

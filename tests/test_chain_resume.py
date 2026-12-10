@@ -12,6 +12,7 @@ output is still read by something.
 
 from __future__ import annotations
 
+import itertools
 import shutil
 import sys
 import types
@@ -19,7 +20,15 @@ from pathlib import Path
 
 import pytest
 
+import _stage9_helpers as H
 from aa_recipe_manager import api
+from aa_recipe_manager.executor.engine.tasks import (
+    ChainInstanceTask,
+    TaskClosure,
+    instance_label,
+    predict_members,
+    run_chain_instance,
+)
 
 MOD = "ar_chain_resume_helpers"
 DEP = '{name: pytest, version: ">=7.0", source: pypi}'
@@ -473,33 +482,226 @@ def test_a_skipped_member_still_reports_its_instance_count(tmp_path, helpers):
     assert hit == "mapped consume: 3 instance(s) (0 computed, 3 cached, 0 skipped)"
 
 
-def test_a_hit_nothing_in_the_chain_reads_is_not_loaded_twice(tmp_path, helpers):
-    """The worker only opens a cache hit that a surviving member will read.
-
-    The client reloads every checkpointed member itself when it folds the
-    chain in, so a worker-side load exists purely to satisfy an in-chain
-    reference. ``summarize`` has none - it is fanned in from outside - and was
-    being opened from the store twice per instance and used once.
-    """
+@pytest.fixture
+def store_reads(monkeypatch):
+    """The steps each store read was for, as ``{"load": [...], "load_json": [...]}``."""
     from aa_recipe_manager.executor.tiered import TieredCheckpointStore
 
-    loads: list[str] = []
-    original = TieredCheckpointStore.load
+    reads: dict[str, list[str]] = {"load": [], "load_json": []}
 
-    def counting_load(self, step_id, **kwargs):
-        loads.append(step_id)
-        return original(self, step_id, **kwargs)
+    def counting(name):
+        original = getattr(TieredCheckpointStore, name)
 
+        def read(self, step_id, **kwargs):
+            reads[name].append(step_id)
+            return original(self, step_id, **kwargs)
+
+        return read
+
+    for name in reads:
+        monkeypatch.setattr(TieredCheckpointStore, name, counting(name))
+    return reads
+
+
+def test_a_hit_is_read_once_and_handed_to_the_client(tmp_path, helpers, store_reads):
+    """Each cache hit of a small JSON member is read once, in the worker.
+
+    ``summarize`` is fanned in from outside the chain and nothing in the chain
+    reads it. ``consume`` is read by ``summarize`` and fanned in as well. The
+    client used to read every instance of both back itself, one at a time,
+    when it folded the chain in.
+    """
     text = _recipe(second_checkpoint=True)
     _run(tmp_path, text)
-    TieredCheckpointStore.load = counting_load
-    try:
-        result = _run(tmp_path, text)
-    finally:
-        TieredCheckpointStore.load = original
+    for reads in store_reads.values():
+        reads.clear()
 
-    # Three instances, one client-side load each, and no worker-side load.
-    assert loads.count("summarize") == 3
+    result = _run(tmp_path, text)
+
+    assert store_reads["load_json"].count("summarize") == 3
+    assert store_reads["load"].count("summarize") == 0
     # consume is read by summarize, which is not skipped, so its load stays.
-    assert loads.count("consume") == 6
+    assert store_reads["load"].count("consume") == 3
+    assert result.outputs["total"]["n"] == 33
     assert result.outputs["total_doubled"]["n"] == 66
+
+
+@pytest.mark.parametrize("executor", ["sequential", "dask"])
+def test_a_computed_small_result_is_not_read_back(
+    tmp_path, helpers, store_reads, executor
+):
+    """A saved small JSON result comes back with its task, not from the cache."""
+    if executor == "dask":
+        pytest.importorskip("distributed")
+    recipe = tmp_path / "recipe.yaml"
+    recipe.write_text(_recipe(), encoding="utf-8")
+
+    result = api.execute(
+        recipe,
+        user_cache_dir=str(tmp_path / "cache"),
+        outputs_dir=str(tmp_path / "out"),
+        temp_dir=str(tmp_path / "tmp"),
+        executor=executor,
+    )
+
+    assert _ran(helpers, "consume") == 3
+    assert store_reads["load"].count("consume") == 0
+    assert store_reads["load_json"].count("consume") == 0
+    assert result.outputs["consume"]["size"] == [1, 11, 21]
+    assert result.outputs["total"]["n"] == 33
+
+
+# ---------------------------------------------------------------------------
+# The forecast of a chain instance
+# ---------------------------------------------------------------------------
+
+
+def _branching_chain():
+    """a -> b -> c -> e, and b -> d -> e, all mapped over one list."""
+
+    def member(sid, callable_name="inc", **inputs):
+        return H.step(
+            sid, callable_name, inputs=inputs, in_ports={p: H.INT for p in inputs},
+            out_ports={"out": H.INT}, output_map={"out": "__return__"},
+            map_over="${seg.items}",
+        )
+
+    return H.build([
+        H.step("seg", "make_list", out_ports={"items": H.LIST},
+               output_map={"items": "__return__"}),
+        member("a", x="${_item}"),
+        member("b", x="${a.out}"),
+        member("c", x="${b.out}"),
+        member("d", x="${b.out}"),
+        member("e", "add", a="${c.out}", b="${d.out}"),
+    ])
+
+
+CHAIN = ("a", "b", "c", "d", "e")
+
+
+class _ListedStore:
+    """A store that holds an entry for each listed member, and saves nothing."""
+
+    write_tier = "user"
+
+    def __init__(self, listed, value=5):
+        self.listed = listed
+        self.value = value
+
+    def has_checkpoint(self, step_id, *, instance_hash=None):
+        return step_id in self.listed
+
+    def load(self, step_id, *, instance_hash=None, keep_reads=False):
+        return {"out": self.value}
+
+    def load_json(self, step_id, *, instance_hash):
+        return {"out": self.value}
+
+    def save(self, *args, **kwargs):
+        return None
+
+    def saved_as_none(self, step_id, *, instance_hash=None):
+        return True
+
+    def hit_tier(self, step_id, *, instance_hash=None):
+        return "user"
+
+
+def _worker(dag, store, *, force=False, force_steps=frozenset()):
+    return types.SimpleNamespace(
+        dag=dag, open_store=lambda: store, force=force, force_steps=force_steps,
+        step_hashes={mid: "0" * 64 for mid in CHAIN}, legacy_hashes={},
+        only_targets=frozenset(), run_id="none", pipeline_inputs={},
+        user_cache_dir=None, outputs_dir=None, temp_dir=None, storage_options=None,
+    )
+
+
+def _task(**fields):
+    return ChainInstanceTask(
+        member_ids=CHAIN, instance_index=0, item=10, combo=None, has_item=True,
+        closure=TaskClosure(), **fields,
+    )
+
+
+def _outcomes(result):
+    """What the worker did, in the forecast's words."""
+    words = {"hit": "cached", "computed": "compute", "skipped": "skipped"}
+    return {
+        m.step_id: "empty" if m.empty else words[m.disposition]
+        for m in result.members
+    }
+
+
+@pytest.mark.parametrize("saved", [CHAIN, ("b", "e")], ids=["eager", "two_saved"])
+@pytest.mark.parametrize("read_outside", [(), ("b",), ("c", "e")])
+@pytest.mark.parametrize("forced", [(), ("d",)])
+def test_the_forecast_is_what_the_worker_does(saved, read_outside, forced):
+    """Over every mix of listed, recorded empty and missing saved members."""
+    dag = _branching_chain()
+    states = [
+        ("missing",) if mid in forced or mid not in saved
+        else ("missing", "listed", "empty")
+        for mid in CHAIN
+    ]
+    seen = set()
+    for mix in itertools.product(*states):
+        listed = frozenset(m for m, state in zip(CHAIN, mix) if state == "listed")
+        for prefiltered in (frozenset(), frozenset({"b"})):
+            task = _task(
+                checkpoint_members=frozenset(saved),
+                maybe_cached=listed,
+                held_empty={
+                    m: "user" for m, state in zip(CHAIN, mix) if state == "empty"
+                },
+                read_outside=frozenset(read_outside),
+                prefiltered=prefiltered,
+            )
+            force_steps = frozenset(forced)
+            predicted = predict_members(
+                task, dag, readable=True, force_steps=force_steps
+            )
+            worker = _worker(dag, _ListedStore(listed), force_steps=force_steps)
+            assert predicted == _outcomes(run_chain_instance(task, worker)), task
+            seen |= set(predicted.values())
+    assert seen == {"compute", "cached", "empty", "skipped"}
+
+
+@pytest.mark.parametrize("store, force", [(None, False), (_ListedStore(CHAIN), True)])
+def test_without_a_readable_cache_every_member_computes(store, force):
+    dag = _branching_chain()
+    task = _task()
+    predicted = predict_members(task, dag, readable=False)
+    assert predicted == dict.fromkeys(CHAIN, "compute")
+    assert _outcomes(run_chain_instance(task, _worker(dag, store, force=force))) == (
+        predicted
+    )
+
+
+def test_a_hit_is_empty_only_when_its_nulls_were_read():
+    """An entry of nulls is known for what it is once another member opens it."""
+    dag = _branching_chain()
+    store = _ListedStore({"b", "e"}, value=None)
+
+    opened = run_chain_instance(
+        _task(maybe_cached=frozenset({"b"})), _worker(dag, store)
+    )
+    unopened = run_chain_instance(
+        _task(maybe_cached=frozenset({"b", "e"})), _worker(dag, store)
+    )
+
+    found = {m.step_id: (m.disposition, m.empty) for m in opened.members}
+    assert found["b"] == ("hit", True)
+    assert found["e"] == ("computed", True), "its upstream is empty"
+    found = {m.step_id: (m.disposition, m.empty) for m in unopened.members}
+    assert found["e"] == ("hit", False)
+
+
+def test_instance_labels():
+    assert instance_label("gs://b/x/D2016-T13.raw") == "D2016-T13.raw"
+    assert instance_label(r"C:\data\a.raw") == "a.raw"
+    assert instance_label("leg 1/2") == "leg 1/2"
+    assert instance_label(10) == "10"
+    assert instance_label({"a": 1}) is None
+    assert instance_label(None, {"k": 2}) == "k=2"
+    assert instance_label("x/a.raw", {"k": 2, "m": "v"}) == "a.raw k=2, m=v"

@@ -441,7 +441,7 @@
           "name": "max_scan_bytes",
           "type": "int",
           "units": null,
-          "description": "Most leading bytes of a remote EK60 or EK80 file to read instead of the whole file, in bytes. Unset reads whole files. Around 1 MiB suits EK60; FM EK80 needs tens of MiB. Too low only costs a whole-file read.",
+          "description": "Most leading bytes of a remote EK60 or EK80 file to read instead of the whole file, in bytes. Unset reads whole files. Around 1 MiB suits EK60 and most EK80 files. Too low only costs a whole-file read.",
           "default": null,
           "set": true,
           "value": "${inputs.max_scan_bytes}",

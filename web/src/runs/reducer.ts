@@ -7,6 +7,8 @@
  */
 import type { LogEntry } from '../api/models';
 import type {
+  ChainProgress,
+  ChainStartedData,
   FinishedStatus,
   InstanceFinishedData,
   LogData,
@@ -19,7 +21,8 @@ import type {
   StepStartedData,
   WarningData,
 } from './events';
-import { PROGRESS_STREAM, progressText } from './progress';
+import { cachedText, dataCounts, PROGRESS_STREAM, progressText } from './progress';
+import { CHAIN_NOT_NEEDED, LOADED_ANY, NO_DATA } from './wording';
 
 export type StepStatus =
   | 'queued'
@@ -43,6 +46,32 @@ export interface InstanceProgress {
   computed: number;
   cached: number;
   skipped: number;
+  /** How many of `computed` hold no data; absent for none. */
+  emptyComputed?: number;
+}
+
+/** How far the files of a mapped chain are, for its members with something to compute. */
+export interface StepWork {
+  done: number;
+  total: number;
+  unit: string;
+  /** The time window has files to check, so `done` of `total` counts the files gone through. */
+  checking: boolean;
+}
+
+/** Why a mapped step has nothing to compute, and how the client words it: "cached in survey, 6 of 6 files". */
+export interface Settled {
+  kind: 'not-needed' | 'cached' | 'no-data';
+  text: string;
+}
+
+/** A mapped or swept chain of a run. */
+export interface ChainRunState {
+  started: ChainStartedData | null;
+  /** The tally of the last instance finished. */
+  progress: ChainProgress | null;
+  /** The instances finished, by index. */
+  finished: ReadonlySet<unknown>;
 }
 
 export interface StepRunState {
@@ -56,6 +85,15 @@ export interface StepRunState {
   seconds: number | null;
   error: StepFailedData | null;
   chain: string[] | null;
+  /**
+   * Set as the chain of a mapped step with nothing to compute starts; cleared
+   * when an instance computes something after all.
+   */
+  settled?: Settled;
+  /** The files done of those with work, for a mapped step with something to compute, until it finishes. */
+  work?: StepWork;
+  /** What the step's time window left of the chain's files, once known. */
+  narrowed?: { kept: number; total: number; unit: string };
 }
 
 export type RunStateStatus = 'pending' | 'running' | FinishedStatus;
@@ -68,7 +106,9 @@ export interface RunState {
   seen: Set<number>;
   started: RunStartedData | null;
   steps: Record<string, StepRunState>;
-  /** Log events, a `progress` line per run and step start and finish, and a `traceback` entry per failed step. */
+  /** The run's mapped and swept chains by name, in start order. */
+  chains: Record<string, ChainRunState>;
+  /** Log events, `progress` entries (progress.ts) and a `traceback` entry per failed step. */
   logs: LogEntry[];
   warnings: WarningData[];
   finished: RunFinishedData | null;
@@ -114,6 +154,7 @@ export function initialRunState(runId: string): RunState {
     seen: new Set(),
     started: null,
     steps: {},
+    chains: {},
     logs: [],
     warnings: [],
     finished: null,
@@ -140,6 +181,46 @@ function asTier(tier: unknown): Tier | null {
   return tier === 'user' || tier === 'survey' ? tier : null;
 }
 
+/** How far a chain is, as its members with work show it. */
+function chainWork(started: ChainStartedData, progress: ChainProgress | null): StepWork {
+  const unit = started.unit;
+  const unchecked = progress ? progress.unchecked : (started.narrowed_by?.unchecked ?? 0);
+  if (unchecked) return { done: progress?.done ?? 0, total: started.instances, unit, checking: true };
+  return { done: progress?.work_done ?? 0, total: progress?.work ?? started.work, unit, checking: false };
+}
+
+/** A step the forecast called not needed loaded a result after all. */
+function settleLoaded(step: StepRunState): void {
+  if (step.settled?.kind === 'not-needed') step.settled = { kind: 'cached', text: LOADED_ANY };
+}
+
+/** The log entry fields naming the chain instance an event came from. */
+function instanceFields(
+  chain: string | null | undefined,
+  data: { instance?: unknown; label?: string | null },
+): Pick<LogEntry, 'instance' | 'chain' | 'label'> {
+  const instance = data.instance ?? null;
+  return chain ? { instance, chain, label: data.label } : { instance };
+}
+
+/** What a progress entry says about its place in the log: the step, or the chain, file and steps it covers. */
+function progressFields(event: RunEvent): Pick<LogEntry, 'step' | 'instance' | 'chain' | 'label' | 'steps'> {
+  switch (event.kind) {
+    case 'run_started':
+    case 'run_finished':
+      return { step: null, instance: null };
+    case 'chain_started':
+      return { step: null, instance: null, steps: (event.data as unknown as ChainStartedData).chain };
+    case 'instance_finished': {
+      const data = event.data as unknown as InstanceFinishedData;
+      const steps = Object.keys(data.members).filter((id) => data.members[id] !== 'skipped');
+      return { step: null, steps, ...instanceFields(data.step, data) };
+    }
+    default:
+      return { step: typeof event.data.step === 'string' ? event.data.step : null, instance: null };
+  }
+}
+
 /**
  * A batch reduction: one copy of the state, edited in place.
  *
@@ -153,6 +234,7 @@ class Draft {
   private stepsCopied = false;
   private logsCopied = false;
   private warningsCopied = false;
+  private copiedChains = new Map<string, Set<unknown>>();
 
   constructor(state: RunState) {
     this.state = { ...state, seen: new Set(state.seen) };
@@ -171,6 +253,18 @@ class Draft {
       this.copied.add(id);
     }
     return steps[id];
+  }
+
+  /** The chain's state, copied once per batch, and its finished set to add to. */
+  private chain(name: string): { chain: ChainRunState; finished: Set<unknown> } {
+    let finished = this.copiedChains.get(name);
+    if (!finished) {
+      const existing = this.state.chains[name] ?? { started: null, progress: null, finished: [] };
+      finished = new Set(existing.finished);
+      this.state.chains = { ...this.state.chains, [name]: { ...existing, finished } };
+      this.copiedChains.set(name, finished);
+    }
+    return { chain: this.state.chains[name], finished };
   }
 
   private addLog(entry: LogEntry): void {
@@ -200,15 +294,13 @@ class Draft {
     state.lastSeq = Math.max(state.lastSeq, event.seq);
     const progress = progressText(event);
     if (progress !== null) {
-      const step = event.kind === 'run_started' || event.kind === 'run_finished' ? null : event.data.step;
       this.addLog({
         seq: event.seq,
         time: event.time,
-        step: typeof step === 'string' ? step : null,
         stream: PROGRESS_STREAM,
         text: progress,
         buffered: false,
-        instance: null,
+        ...progressFields(event),
       });
     }
     switch (event.kind) {
@@ -218,6 +310,9 @@ class Draft {
         break;
       case 'plan':
         this.plan(event.data as unknown as PlanData);
+        break;
+      case 'chain_started':
+        this.chainStarted(event.data as unknown as ChainStartedData);
         break;
       case 'step_started':
         this.stepStarted(event.data as unknown as StepStartedData);
@@ -240,7 +335,7 @@ class Draft {
           stream: data.stream,
           text: data.text,
           buffered: Boolean(data.buffered),
-          instance: data.instance ?? null,
+          ...instanceFields(data.chain, data),
         });
         break;
       }
@@ -271,6 +366,31 @@ class Draft {
     }
   }
 
+  private chainStarted(data: ChainStartedData): void {
+    const { chain } = this.chain(data.step);
+    chain.started = data;
+    const work = chainWork(data, chain.progress);
+    for (const id of data.chain) {
+      const step = this.step(id);
+      if (terminal(step.status)) continue;
+      const counts = data.members[id];
+      if (counts.compute) step.work = work;
+      else if (counts.cached) step.settled = { kind: 'cached', text: cachedText(counts, data.unit) };
+      else step.settled = { kind: 'not-needed', text: CHAIN_NOT_NEEDED };
+    }
+    this.narrow(chain);
+  }
+
+  /** Give the step with the time window what it left: the forecast, then the count once every file is done. */
+  private narrow({ started, progress }: ChainRunState): void {
+    const narrowed = started?.narrowed_by;
+    if (!started || !narrowed) return;
+    const total = started.instances;
+    const known = narrowed.unchecked ? null : total - narrowed.empty;
+    const kept = progress?.done === total ? (progress.with_data ?? known) : known;
+    if (kept !== null) this.step(narrowed.step).narrowed = { kept, total, unit: started.unit };
+  }
+
   private stepStarted(data: StepStartedData): void {
     const step = this.step(data.step);
     if (!terminal(step.status)) step.status = this.finished ? 'stopped' : 'running';
@@ -285,12 +405,33 @@ class Draft {
       const step = this.step(id);
       const counts = step.instances;
       counts.done += 1;
-      if (disposition === 'computed') counts.computed += 1;
+      const empty = data.empty?.includes(id) ?? false;
+      if (disposition === 'computed') {
+        counts.computed += 1;
+        if (empty) counts.emptyComputed = (counts.emptyComputed ?? 0) + 1;
+        // The forecast was wrong: an entry it counted on could not be read.
+        else step.settled = undefined;
+      }
       // Core reports an instance cache hit as "hit"; accept the step form ("hit-user-cache") too.
-      else if (disposition === 'hit' || disposition.startsWith('hit-')) counts.cached += 1;
+      else if (disposition === 'hit' || disposition.startsWith('hit-')) {
+        counts.cached += 1;
+        if (!empty) settleLoaded(step);
+      }
       else if (disposition === 'skipped') counts.skipped += 1;
       if (counts.count === null && typeof data.count === 'number') counts.count = data.count;
     }
+    if (!data.progress) return;
+    const { chain, finished } = this.chain(data.step);
+    finished.add(data.instance);
+    if (data.progress.done < (chain.progress?.done ?? 0)) return;
+    chain.progress = data.progress;
+    if (!chain.started) return;
+    const work = chainWork(chain.started, chain.progress);
+    for (const id of chain.started.chain) {
+      const step = this.step(id);
+      if (!step.settled && !terminal(step.status)) step.work = work;
+    }
+    this.narrow(chain);
   }
 
   private stepFinished(data: StepFinishedData): void {
@@ -301,6 +442,7 @@ class Draft {
     step.seconds = data.seconds ?? null;
     step.index = data.index;
     step.total = data.total;
+    step.work = undefined;
     if (data.instances) {
       const { count, computed, cached, skipped } = data.instances;
       const counts = step.instances;
@@ -309,12 +451,23 @@ class Draft {
       counts.cached = cached;
       counts.skipped = skipped;
       counts.done = Math.max(counts.done, computed + cached + skipped);
+      counts.emptyComputed = data.instances.empty_computed || undefined;
+      this.settle(step, data);
     }
+  }
+
+  /** A mapped step's own final counts correct what its chain's forecast said. */
+  private settle(step: StepRunState, data: StepFinishedData): void {
+    const { computed, loaded, empty } = dataCounts(data.instances!);
+    if (computed) step.settled = undefined;
+    else if (loaded) settleLoaded(step);
+    else if (empty && !data.summarized) step.settled = { kind: 'no-data', text: NO_DATA };
   }
 
   private stepFailed(event: RunEvent, data: StepFailedData): void {
     const step = this.step(data.step);
     step.status = 'failed';
+    step.settled = undefined;
     step.error = data;
     step.seconds = data.seconds ?? null;
     if (data.chain) step.chain = data.chain;
@@ -328,7 +481,7 @@ class Draft {
       stream: 'traceback',
       text: data.traceback || [data.error_type, data.message].filter(Boolean).join(': '),
       buffered: false,
-      instance: data.instance ?? null,
+      ...instanceFields(data.head, data),
     });
   }
 

@@ -253,6 +253,9 @@ function offersLine(resolution: Resolution, layer: EchogramLayer): boolean {
 function readAnswer(found: StepArtifacts, drawn = false): { resolution: Resolution } | { miss: string } {
   const block = found.echogram;
   if (!block.available) return { miss: block.reason ?? 'This server cannot draw echograms.' };
+  if (found.empty > 0 && found.empty === found.found) {
+    return { miss: `${found.step_id} has nothing to draw: all ${found.empty} of its files are empty, as when a time window misses them.` };
+  }
   if (!block.resolution) return { miss: block.reason ?? `${found.step_id} has no saved output to draw.` };
   const resolution = asResolution(block.resolution);
   if (drawn && (resolution.status !== 'found' || !resolution.kind)) return { miss: missText(resolution) };

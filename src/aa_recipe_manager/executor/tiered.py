@@ -69,7 +69,11 @@ class CheckpointStore(Protocol):
     def recorded_artifacts(self, step_id: str) -> list[str] | None: ...
 
     def load(
-        self, step_id: str, *, instance_hash: str | None = None
+        self,
+        step_id: str,
+        *,
+        instance_hash: str | None = None,
+        keep_reads: bool = False,
     ) -> dict[str, Any]: ...
 
     def save(
@@ -305,10 +309,44 @@ class TieredCheckpointStore:
         interrupted write, so a present key still needs a probe, while an
         absent one is a certain miss.
         """
-        keys: set[str] = set()
+        return set().union(*self.tier_entry_keys(step_id).values())
+
+    def tier_entry_keys(self, step_id: str) -> dict[str, set[str]]:
+        """:meth:`entry_keys` by tier, in read order, from the same listings."""
+        return {
+            tier: self._managers[tier].entry_keys(step_id)
+            for tier in self._read_order
+        }
+
+    def empty_instances(
+        self, step_id: str, step_hash: str | None = None
+    ) -> dict[str, set[str]]:
+        """Instance hashes each read tier records as empty for a mapped step.
+
+        From one read of the empty instance index per tier (see
+        ``executor/empties.py``). An entry listed at the same address takes
+        precedence, which is the caller's to check.
+
+        Args:
+            step_id: The step.
+            step_hash: Its base hash; the store's current one when None.
+
+        Returns:
+            The recorded hashes by tier, in read order; a tier with none is
+            left out.
+        """
+        from aa_recipe_manager.executor.empties import read_empty_index
+
+        found: dict[str, set[str]] = {}
         for tier in self._read_order:
-            keys |= self._managers[tier].entry_keys(step_id)
-        return keys
+            manager = self._managers[tier]
+            base = step_hash or manager.hashes.get(step_id)
+            if not base:
+                continue
+            held = read_empty_index(manager.location, step_id, base)
+            if held:
+                found[tier] = held
+        return found
 
     @property
     def read_order(self) -> list[str]:
@@ -480,8 +518,17 @@ class TieredCheckpointStore:
         return None
 
     def load(
-        self, step_id: str, *, instance_hash: str | None = None
+        self,
+        step_id: str,
+        *,
+        instance_hash: str | None = None,
+        keep_reads: bool = False,
     ) -> dict[str, Any]:
+        """Load a saved step from the tier that holds it.
+
+        ``keep_reads`` applies to an instance of a mapped step; see
+        :meth:`CheckpointManager.load`.
+        """
         if instance_hash is not None:
             key = (step_id, instance_hash)
             with self._lock:
@@ -496,7 +543,9 @@ class TieredCheckpointStore:
                     f"no checkpoint for step {step_id!r} instance "
                     f"{instance_hash!r} in tiers {self._read_order}"
                 )
-            return self._managers[tier].load(step_id, instance_hash=instance_hash)
+            return self._managers[tier].load(
+                step_id, instance_hash=instance_hash, keep_reads=keep_reads
+            )
         manager = self._manager_for(step_id)
         if manager is not None:
             return manager.load(step_id)
@@ -506,6 +555,22 @@ class TieredCheckpointStore:
         raise FileNotFoundError(
             f"no checkpoint for step {step_id!r} in tiers {self._read_order}"
         )
+
+    def load_json(self, step_id: str, *, instance_hash: str) -> dict[str, Any] | None:
+        """Load an instance whose outputs are all saved as JSON, else None.
+
+        Reads the tier :meth:`load` would. See
+        :meth:`CheckpointManager.load_json`.
+        """
+        key = (step_id, instance_hash)
+        with self._lock:
+            tier = self._instance_hit_tier.get(key)
+        if tier is None and self.has_checkpoint(step_id, instance_hash=instance_hash):
+            with self._lock:
+                tier = self._instance_hit_tier[key]
+        if tier is None:
+            return None
+        return self._managers[tier].load_json(step_id, instance_hash=instance_hash)
 
     def save(
         self,

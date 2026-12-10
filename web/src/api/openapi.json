@@ -877,13 +877,36 @@
         "type": "object"
       },
       "LogEntry": {
+        "description": "One entry of a run's log.\n\n``chain``, ``instance`` and ``label`` name the mapped chain instance (the\nfile) an entry came from. ``steps`` lists the steps a line about a whole\nchain or file covers, whose ``step`` is then null.",
         "properties": {
           "buffered": {
             "title": "Buffered",
             "type": "boolean"
           },
+          "chain": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Chain"
+          },
           "instance": {
             "title": "Instance"
+          },
+          "label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Label"
           },
           "seq": {
             "title": "Seq",
@@ -899,6 +922,20 @@
               }
             ],
             "title": "Step"
+          },
+          "steps": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Steps"
           },
           "stream": {
             "title": "Stream",
@@ -2579,6 +2616,11 @@
           "echogram": {
             "$ref": "#/components/schemas/EchogramBlock"
           },
+          "empty": {
+            "default": 0,
+            "title": "Empty",
+            "type": "integer"
+          },
           "fanned_out": {
             "title": "Fanned Out",
             "type": "boolean"
@@ -2672,11 +2714,24 @@
             ],
             "title": "Instances"
           },
+          "instances_empty": {
+            "default": 0,
+            "title": "Instances Empty",
+            "type": "integer"
+          },
           "instances_held": {
             "additionalProperties": {
               "type": "integer"
             },
             "title": "Instances Held",
+            "type": "object"
+          },
+          "instances_held_data": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "default": {},
+            "title": "Instances Held Data",
             "type": "object"
           },
           "note": {

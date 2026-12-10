@@ -257,6 +257,15 @@ export function Done() {
   );
 }
 
+/** A muted checkmark on a mapped step with nothing to compute; the title says why. */
+export function Settled({ title }: { title: string }) {
+  return (
+    <span className="rc-run-mark rc-run-settled" role="img" aria-label={title} title={title}>
+      <Icon icon="check" />
+    </span>
+  );
+}
+
 /** A spinning ring shown on a step or sub-recipe while it runs. */
 export function Spinner() {
   return <span className="rc-run-mark rc-run-spinner" role="img" aria-label="Running" title="Running" />;

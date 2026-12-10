@@ -1056,6 +1056,35 @@ textarea.rc-input {
   color: var(--rc-error);
 }
 
+/* One file of a mapped chain: its heading, and its lines when open. */
+.rc-log-file {
+  padding: 1px 6px;
+  color: var(--rc-muted);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+summary.rc-log-file {
+  cursor: pointer;
+}
+
+summary.rc-log-file:hover {
+  color: var(--rc-fg);
+}
+
+div.rc-log-file {
+  padding-left: 20px;
+}
+
+.rc-log-file-failed {
+  color: var(--rc-error);
+}
+
+.rc-log-block .rc-log-line {
+  margin-left: 10px;
+  border-left: 2px solid var(--rc-line);
+}
+
 .rc-log-hidden {
   padding: 2px 6px;
   color: var(--rc-faint);

@@ -523,10 +523,11 @@ def migrate_earlier_entries(ctx: RunContext) -> None:
     there (``TieredCheckpointStore.alias_adopted``); one whose earlier entry
     is incomplete gets none, and is computed and saved at its current hash.
     Each instance of a fanned out step listed only at its earlier-rule
-    address gets an alias too, when the chain's fan out source is a cached
-    list; the run's cache listing (``PipelineRunner._with_cache_listing``)
-    catches the rest as the chain runs. A ``--force`` run adopts nothing and
-    writes fresh entries instead. Fills ``ctx.migrated`` and
+    address, and not recorded as empty at its current one, gets an alias too,
+    when the chain's fan out source is a cached list; the run's cache
+    listing (``PipelineRunner._with_cache_listing``) catches the rest as the
+    chain runs. A ``--force`` run adopts nothing and writes fresh entries
+    instead. Fills ``ctx.migrated`` and
     ``ctx.migrated_instances``.
     """
     from aa_recipe_manager.executor.engine.tasks import instance_cache_readable
@@ -561,10 +562,12 @@ def migrate_earlier_entries(ctx: RunContext) -> None:
                 for d in discriminators
             ]
             keys = store.entry_keys(mid)
+            recorded = store.empty_instances(mid, ctx.step_hashes[mid]).values()
             todo = [
                 (mid, current, earlier)
                 for current, earlier in pairs
                 if entry_dir_parts(mid, current)[1] not in keys
+                and not any(current in hashes for hashes in recorded)
                 and entry_dir_parts(mid, earlier)[1] in keys
             ]
             done = store.write_aliases(todo)

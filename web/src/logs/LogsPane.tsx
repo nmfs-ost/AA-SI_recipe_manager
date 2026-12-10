@@ -1,10 +1,21 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { LogEntry, RunRecord } from '../api/models';
 import { useRunLog, useRuns } from '../api/queries';
+import type { RunState } from '../runs/reducer';
 import { heldRun, shownRun, useRunStore } from '../runs/store';
 import { useSessionStore } from '../state/session';
 import { plural } from '../text';
-import { filterLogs, instanceText, lastEntries, LOG_STREAMS, stepsOf, type LogFilter } from './logList';
+import {
+  blockTitle,
+  filterLogs,
+  groupEntries,
+  instanceText,
+  lastEntries,
+  LOG_STREAMS,
+  stepsOf,
+  type FileBlock,
+  type LogFilter,
+} from './logList';
 
 /** "run 3: completed, 2026-10-14 10:21" for the run selector. */
 export function runLabel(run: RunRecord, number: number): string {
@@ -12,19 +23,85 @@ export function runLabel(run: RunRecord, number: number): string {
   return `run ${number}: ${run.status}, ${when}`;
 }
 
+const LogLine = memo(function LogLine({ entry }: { entry: LogEntry }) {
+  // Inside a file's block the heading names the instance.
+  const instance = entry.chain ? '' : instanceText(entry.instance);
+  return (
+    <div className={`rc-log-line rc-log-${entry.stream}`} data-stream={entry.stream}>
+      <span className="rc-log-step">
+        {entry.step ?? 'run'}
+        {instance && `[${instance}]`}
+      </span>
+      <pre className="rc-log-text">{entry.text}</pre>
+    </div>
+  );
+});
+
+function entryKey(entry: LogEntry): string {
+  return `${entry.seq}-${entry.stream}-${entry.time}`;
+}
+
+interface LogBlockProps {
+  block: FileBlock;
+  /** Whether the block should be open now. The user can still fold or open it. */
+  open: boolean;
+  /** Changes when the block's traceback is asked for. */
+  focus: number;
+  /** The list follows its end, so nobody reads the block and it may fold on its own. */
+  follow: boolean;
+  onOpen: () => void;
+}
+
+/** One file's log, folded under its heading; only an open block draws its lines. */
+function LogBlock({ block, open, focus, follow, onOpen }: LogBlockProps) {
+  const [shown, setShown] = useState(open);
+  const [asked, setAsked] = useState({ open, focus });
+  if (asked.open !== open || asked.focus !== focus) {
+    setAsked({ open, focus });
+    if (open || follow) setShown(open);
+  }
+  const title = blockTitle(block);
+  if (block.entries.length === 0) return <div className="rc-log-file">{title}</div>;
+  return (
+    <details className="rc-log-block" open={shown}>
+      <summary
+        className={`rc-log-file${block.failed ? ' rc-log-file-failed' : ''}`}
+        onClick={(event) => {
+          event.preventDefault();
+          setShown(!shown);
+          if (!shown) onOpen();
+        }}
+      >
+        {title}
+      </summary>
+      {shown && block.entries.map((entry) => <LogLine key={entryKey(entry)} entry={entry} />)}
+    </details>
+  );
+}
+
 interface LogListProps {
   entries: LogEntry[];
   filter: LogFilter;
   /** Incremented to scroll to the filtered step's traceback. */
   focus: number;
+  /** The run going, whose unfinished files are open; null for a finished one. */
+  live: RunState | null;
 }
 
-/** The filtered log: the last entries, following the end unless the user scrolls up. */
-export function LogList({ entries, filter, focus }: LogListProps) {
+/**
+ * The filtered log: the last entries, following the end unless the user
+ * scrolls up or opens a block. A file's block is open while the file runs,
+ * when it failed, and under a filter.
+ */
+export function LogList({ entries, filter, focus, live }: LogListProps) {
   const list = useRef<HTMLDivElement>(null);
   const [follow, setFollow] = useState(true);
   const filtered = useMemo(() => filterLogs(entries, filter), [entries, filter]);
-  const { shown, hidden } = lastEntries(filtered);
+  const { shown, hidden } = useMemo(() => lastEntries(filtered), [filtered]);
+  const items = useMemo(() => groupEntries(shown), [shown]);
+  const filtering = Boolean(filter.step || filter.stream || filter.text.trim());
+  const running = (block: FileBlock) =>
+    live !== null && !block.done && !live.chains[block.chain]?.finished.has(block.instance);
   // Starts at 0 so a request made just before the pane opened is honoured.
   const focused = useRef(0);
 
@@ -58,15 +135,21 @@ export function LogList({ entries, filter, focus }: LogListProps) {
       <div className="rc-log" ref={list} onScroll={onScroll} role="log" aria-label="Run log">
         {hidden > 0 && <div className="rc-log-hidden">{plural(hidden, 'earlier entry')} hidden</div>}
         {shown.length === 0 && <div className="rc-empty">No log entries.</div>}
-        {shown.map((entry) => (
-          <div key={`${entry.seq}-${entry.stream}-${entry.time}`} className={`rc-log-line rc-log-${entry.stream}`} data-stream={entry.stream}>
-            <span className="rc-log-step">
-              {entry.step ?? 'run'}
-              {instanceText(entry.instance) && `[${instanceText(entry.instance)}]`}
-            </span>
-            <pre className="rc-log-text">{entry.text}</pre>
-          </div>
-        ))}
+        {items.map((item) =>
+          'entries' in item ? (
+            <LogBlock
+              // A new block when filtering starts or ends, so it opens or folds afresh.
+              key={`${item.key}/${filtering}`}
+              block={item}
+              open={filtering || item.failed || running(item)}
+              focus={item.failed ? focus : 0}
+              follow={follow}
+              onOpen={() => setFollow(false)}
+            />
+          ) : (
+            <LogLine key={entryKey(item)} entry={item} />
+          ),
+        )}
       </div>
     </>
   );
@@ -88,7 +171,7 @@ export function LogsPane() {
   const { setLogRun, setLogStep } = useRunStore.getState();
 
   const entries = held ? held.logs : (fetched.data?.entries ?? []);
-  const steps = stepsOf(entries);
+  const steps = useMemo(() => stepsOf(entries), [entries]);
   const filter = useMemo(() => ({ step: logStep, stream, text }), [logStep, stream, text]);
 
   if (!sid) return <div className="rc-placeholder">No session is open.</div>;
@@ -148,9 +231,9 @@ export function LogsPane() {
       </div>
       {fetched.error && !held && <div className="rc-field-error">{fetched.error.message}</div>}
       {fetched.data?.truncated && !held && (
-        <div className="rc-field-help">The server sent the first part of a long log.</div>
+        <div className="rc-field-help">Only the last part of this long log is shown.</div>
       )}
-      <LogList entries={entries} filter={filter} focus={logFocus} />
+      <LogList entries={entries} filter={filter} focus={logFocus} live={held && !held.finished ? held : null} />
     </div>
   );
 }

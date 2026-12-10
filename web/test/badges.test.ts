@@ -4,24 +4,33 @@ import type { Preview, StepPreview } from '../src/api/models';
 import { buildView } from '../src/diagram/buildView';
 import { layoutKey } from '../src/diagram/useLayout';
 import {
+  holdingTiers,
   includeProgress,
   includeSummary,
   notNeeded,
   partlyHeld,
+  doneInRun,
   predictedOf,
   runMarks,
+  runningNow,
   savedOnDisk,
+  settledInRun,
+  settledText,
   skippedCached,
   statusText,
   stepBadges,
   surveyBackedSteps,
   tierLetter,
+  type StepBadge,
 } from '../src/runs/badges';
 import { parseRunEvents, type RunEvent, type RunStartedData } from '../src/runs/events';
 import { initialRunState, reduceEvents, type StepRunState, type StepStatus } from '../src/runs/reducer';
 import { NOT_NEEDED, SKIPPED_CACHED } from '../src/runs/wording';
 import cachedText from './fixtures/cached.events.jsonl?raw';
 import uc1Json from './fixtures/uc1.graph.json';
+import chainsText from './fixtures/chains.events.jsonl?raw';
+import unindexedText from './fixtures/unindexed.events.jsonl?raw';
+import windowedText from './fixtures/windowed.events.jsonl?raw';
 import { withSubGraph } from './helpers';
 
 const CHAIN = 'inc:sub/chain.yaml';
@@ -39,6 +48,8 @@ function step(id: string, overrides: Partial<StepPreview> = {}): StepPreview {
     fanned_out: false,
     instances: null,
     instances_held: {},
+    instances_empty: 0,
+    instances_held_data: {},
     note: null,
     ...overrides,
   };
@@ -115,7 +126,7 @@ describe('stepBadges', () => {
   it('fills from a finished run and marks a result with another hash stale', () => {
     const badges = stepBadges(withSubGraph, PREVIEW, runMarks(finishedRun()));
     expect(badges.seed).toMatchObject({ predicted: 'user', actual: 'computed', stale: true });
-    expect(badges.chain_inc).toMatchObject({ actual: 'hit-survey-cache', stale: false, progress: { done: 3, count: 3 } });
+    expect(badges.chain_inc).toMatchObject({ actual: 'hit-survey-cache', stale: false, progress: null });
     expect(badges.total).toMatchObject({ actual: 'computed', stale: false });
     expect(badges.leaf_add.actual).toBeNull();
   });
@@ -377,10 +388,34 @@ describe('savedOnDisk for steps never saved and steps partly saved', () => {
 
   it('counts a fanned out step some tier partly holds as drawable, and says how much', () => {
     const partly = step('x', { fanned_out: true, instances: 3, instances_held: { user: 2 } });
-    expect(partlyHeld(partly)).toEqual({ count: 2, of: 3 });
+    expect(partlyHeld(partly)).toEqual({ count: 2, of: 3, withData: false });
     expect(savedOnDisk(partly, undefined)).toBe(true);
     expect(partlyHeld(step('x', { held_by: ['user'], instances: 3, instances_held: { user: 3 } }))).toBeNull();
     expect(partlyHeld(step('x'))).toBeNull();
+  });
+
+  it('counts over the files with data when the preview knows some are empty', () => {
+    const windowed = { fanned_out: true, instances: 3322, instances_empty: 3316 };
+    const partly = step('x', {
+      ...windowed,
+      instances_held: { user: 549 },
+      instances_held_data: { user: 4 },
+    });
+    expect(partlyHeld(partly)).toEqual({ count: 4, of: 6, withData: true });
+    expect(holdingTiers(partly)).toEqual([]);
+
+    const whole = step('x', {
+      ...windowed,
+      instances_held: { user: 3320 },
+      instances_held_data: { user: 6, survey: 0 },
+    });
+    expect(holdingTiers(whole)).toEqual(['user']);
+    expect(partlyHeld(whole)).toBeNull();
+    expect(savedOnDisk(whole, undefined)).toBe(true);
+
+    const none = step('x', { ...windowed, instances_held: { user: 100 }, instances_held_data: { user: 0 } });
+    expect(partlyHeld(none)).toBeNull();
+    expect(savedOnDisk(none, undefined)).toBe(false);
   });
 });
 
@@ -458,5 +493,128 @@ describe('includeProgress', () => {
     expect(layoutKey(buildView(withSubGraph, options), 'RIGHT')).toBe(
       layoutKey(buildView(withSubGraph, { ...options, runSteps: running }), 'RIGHT'),
     );
+  });
+});
+
+describe('a mapped chain with a forecast', () => {
+  // The fixture's chain sv, window, count on three steps of the with_sub graph.
+  const NAMES: Record<string, string> = { sv: 'chain_inc', window: 'leaf_add', count: 'total' };
+  const renamed = (text: string) =>
+    parseRunEvents(text.replace(/"(sv|window|count)"(?!: \d)/g, (_, name: string) => `"${NAMES[name]}"`));
+  const windowed = renamed(windowedText);
+  const unindexed = renamed(unindexedText);
+  const state = (events: RunEvent[], seq: number) =>
+    reduceEvents(initialRunState('r1'), events.filter((item) => item.seq <= seq));
+  const badges = (events: RunEvent[], seq: number) => stepBadges(withSubGraph, null, runMarks(state(events, seq)));
+
+  it('settles a cached step at once, marks what the window left, and counts the files with work', () => {
+    for (const seq of [10, 14, 17]) {
+      const { chain_inc: sv, leaf_add: window, total: count } = badges(windowed, seq);
+      expect(sv).toMatchObject({ actual: 'running', progress: null, settled: 'Cached in user, 2 of 2 files' });
+      expect([settledInRun(sv), runningNow(sv)]).toEqual([true, false]);
+      expect(window.narrowed).toEqual({
+        text: '2 of 6',
+        title: '2 of 6 files have data in the window; 4 skipped',
+      });
+      const done = seq === 17 ? 1 : 0;
+      expect(count.progress).toEqual({ done, count: 2, title: `${done} of 2 files done` });
+      expect([settledInRun(count), runningNow(count)]).toEqual([false, true]);
+    }
+  });
+
+  it('counts the files checked while the window is not known, then what it left', () => {
+    const going = badges(unindexed, 13);
+    expect(going.leaf_add).toMatchObject({ narrowed: null, progress: { done: 3, count: 6, title: '3 of 6 files checked' } });
+    expect(badges(unindexed, 26).leaf_add).toMatchObject({ narrowed: { text: '2 of 6' }, progress: null });
+  });
+
+  it('drops the progress chip as a step ends, when its own counts can differ from its chain', () => {
+    const event = (seq: number, kind: string, data: Record<string, unknown>): RunEvent => ({ seq, time: seq, kind, run_id: 'x', data });
+    const none = { compute: 0, cached: 0, empty: 0, skipped: 0, tier: null };
+    const events = [
+      event(1, 'chain_started', {
+        step: 'leaf_add', chain: ['leaf_add', 'total'], instances: 2, unit: 'file', work: 1, narrowed_by: null,
+        members: { leaf_add: { ...none, compute: 1, cached: 1 }, total: { ...none, compute: 1, cached: 1 } },
+      }),
+      event(2, 'step_started', { step: 'leaf_add', index: 1, total: 2, instances: 2, chain: ['leaf_add', 'total'] }),
+      event(3, 'instance_finished', {
+        step: 'leaf_add', members: { leaf_add: 'computed', total: 'computed' }, instance: 0, count: 2, seconds: 1,
+        work: true, empty: [], progress: { done: 1, work_done: 1, work: 1, unchecked: 0, with_data: null, eta_seconds: 0 },
+      }),
+      event(4, 'step_finished', {
+        step: 'leaf_add', disposition: 'computed', index: 1, total: 2,
+        instances: { count: 2, computed: 1, cached: 1, skipped: 0, empty_computed: 0, empty_cached: 0 },
+      }),
+    ];
+    expect(badges(events, 3).leaf_add.progress).toMatchObject({ done: 1, count: 1 });
+    expect(badges(events, 4).leaf_add).toMatchObject({ actual: 'computed', progress: null });
+    // A step stopped early keeps how far its chain got.
+    const failed = event(4, 'step_failed', { step: 'total', index: 2, total: 2, chain: ['leaf_add', 'total'] });
+    expect(badges([...events.slice(0, 3), failed], 4).leaf_add).toMatchObject({ actual: 'stopped', progress: { done: 1, count: 1 } });
+  });
+
+  it.each([
+    ['fails', { kind: 'step_failed', data: { step: 'total', index: 5, total: 6, chain: ['chain_inc', 'leaf_add', 'total'] } }],
+    ['is cancelled', { kind: 'run_finished', data: { status: 'cancelled' } }],
+  ])('keeps a settled step settled when its chain %s', (_, end) => {
+    const stop = { seq: 18, time: 18, run_id: 'x', ...end };
+    const run = reduceEvents(state(windowed, 17), [stop]);
+    const marks = stepBadges(withSubGraph, null, runMarks(run));
+    expect(marks.chain_inc).toMatchObject({ actual: 'stopped', progress: null, settled: 'Cached in user, 2 of 2 files' });
+    expect([settledInRun(marks.chain_inc), settledInRun(marks.leaf_add)]).toEqual([true, false]);
+    expect(settledText(run.steps.chain_inc)).toBe('cached in user, 2 of 2 files');
+    expect(settledText(run.steps.leaf_add)).toBeNull();
+    const include = (steps: string[]) => ({ ...findInclude(withSubGraph, CHAIN)!, steps });
+    expect(includeProgress(include(['chain_inc']), run.steps)).toBe('complete');
+    expect(includeProgress(include(['chain_inc', 'leaf_add']), run.steps)).toBe('1 of 2 done');
+
+    // A step that computed a file after all was really stopped.
+    const computing = windowed.map((item) =>
+      item.seq === 17 ? { ...item, data: { ...item.data, members: { chain_inc: 'computed', leaf_add: 'computed', total: 'computed' } } } : item,
+    );
+    const stopped = reduceEvents(state(computing, 17), [stop]);
+    expect(settledText(stopped.steps.chain_inc)).toBeNull();
+    expect(includeProgress(include(['chain_inc']), stopped.steps)).toBe('0 of 1 done');
+  });
+
+  it('agrees with itself once the run has finished', () => {
+    const { chain_inc: sv, leaf_add: window, total: count } = badges(windowed, 26);
+    expect(sv).toMatchObject({ actual: 'hit-user-cache', progress: null, settled: 'Cached in user, 2 of 2 files' });
+    expect(doneInRun(sv)).toBe(true);
+    expect(window).toMatchObject({ narrowed: { text: '2 of 6' }, progress: null });
+    expect(count).toMatchObject({ progress: null, settled: null });
+  });
+
+  it('counts settled members as done and the files of the chain once in a sub-recipe', () => {
+    const include = (steps: string[]) => ({ ...findInclude(withSubGraph, CHAIN)!, steps });
+    const live = state(windowed, 17).steps;
+    expect(includeProgress(include(['chain_inc', 'leaf_add', 'total']), live)).toBe('1 of 3 done, 1 of 2 files');
+    expect(includeProgress(include(['chain_inc']), live)).toBe('complete');
+    // Every file forecast to have work came out empty.
+    const none = { ...live.total, work: { done: 0, total: 0, unit: 'file', checking: false } };
+    expect(includeProgress(include(['chain_inc', 'total']), { ...live, total: none })).toBe('1 of 2 done');
+    expect(stepBadges(withSubGraph, null, { steps: { total: none }, live: true, preview: null }).total.progress).toBeNull();
+    expect(includeProgress(include(['leaf_add', 'total']), state(unindexed, 13).steps)).toBe('0 of 2 done, 3 of 6 files');
+    const options = { drill: [], connected: false, selected: null, expandedSteps: new Set<string>(), expandedBoxes: new Set<string>() };
+    const only: Record<string, StepBadge> = { ...badges(windowed, 17), leaf_add: badges(windowed, 17).chain_inc };
+    const box = (marks: typeof only) => buildView(withSubGraph, { ...options, badges: marks }).nodes.find((node) => node.id === CHAIN);
+    expect(box(badges(windowed, 17))).toMatchObject({ data: { status: 'running' } });
+    expect(box(only)).toMatchObject({ data: { status: null } });
+  });
+
+  it('words the survey sized chain and a step with no data', () => {
+    const run = reduceEvents(initialRunState('r1'), parseRunEvents(chainsText).slice(0, 3));
+    expect(run.steps.read_raw.settled).toEqual({ kind: 'not-needed', text: 'not needed' });
+    expect(run.steps.compute_sv.settled).toEqual({ kind: 'cached', text: 'cached in survey, 6 of 6 files' });
+    expect(run.steps.dive_sv).toMatchObject({ narrowed: { kept: 6, total: 3322 }, work: { done: 1, total: 6 } });
+    const raw = { ...run.steps.read_raw, status: 'skipped' as const };
+    expect(settledText(raw)).toBe('not needed');
+    const marks = (step: StepRunState) => stepBadges(withSubGraph, null, { steps: { total: step }, live: true, preview: null }).total;
+    expect(marks(raw).settled).toBe('Not needed for any file in this run');
+    const empty = marks({ ...raw, status: 'computed', settled: { kind: 'no-data', text: 'no data' } });
+    expect(empty.settled).toBe('No data: every result came out empty');
+    expect([settledInRun(empty), doneInRun(empty)]).toEqual([true, false]);
+    const loaded = marks({ ...raw, status: 'hit-user-cache', settled: { kind: 'cached', text: 'loaded from cache' } });
+    expect(loaded.settled).toBe('Loaded from cache');
   });
 });

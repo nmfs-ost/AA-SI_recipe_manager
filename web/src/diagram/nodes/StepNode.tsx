@@ -1,6 +1,14 @@
 import { echogramCandidate, opLabel, type StepNode as GraphStep } from '../../api/graph';
 import { Prose } from '../../Prose';
-import { doneInRun, notNeeded, skippedCached, tierLetter, type StepBadge } from '../../runs/badges';
+import {
+  doneInRun,
+  notNeeded,
+  runningNow,
+  settledInRun,
+  skippedCached,
+  tierLetter,
+  type StepBadge,
+} from '../../runs/badges';
 import { NOT_NEEDED_TITLE, SKIPPED_CACHED_TITLE } from '../../runs/wording';
 import { clip, firstSentence, plainText } from '../../text';
 import type { Badge } from '../buildView';
@@ -11,6 +19,7 @@ import {
   Handles,
   Icon,
   IconButton,
+  Settled,
   Spinner,
   stateClass,
   Waiting,
@@ -33,10 +42,12 @@ const LETTER_TITLE = { S: 'survey cache', U: 'user cache', M: 'already done (mar
 /** Class names for a step's run marks: prediction outline, actual fill, stale, survey backed. */
 export function badgeClass(badge: StepBadge | null): string {
   if (!badge) return '';
+  // Grey, not the green of a computed step, when every result came out empty.
+  const actual = badge.actual === 'computed' && settledInRun(badge) ? 'skipped' : badge.actual;
   return [
     badge.predicted && `rc-pred-${badge.predicted}`,
-    badge.actual && `rc-actual-${badge.actual}`,
-    badge.actual === 'running' && 'rc-running',
+    actual && `rc-actual-${actual}`,
+    runningNow(badge) && 'rc-running',
     badge.stale && 'rc-stale',
     badge.surveyBacked && 'rc-survey-backed',
   ]
@@ -45,36 +56,44 @@ export function badgeClass(badge: StepBadge | null): string {
 }
 
 /**
- * The step's place in the run, drawn over its bottom right corner: an
- * clock while it waits, a spinner while it runs, a checkmark once done.
+ * The step's place in the run, drawn over its bottom right corner: a clock
+ * while it waits, a spinner while it runs, a checkmark once done, and a muted
+ * one as soon as a mapped step is known to have nothing to compute.
  */
 function RunStatus({ badge }: { badge: StepBadge }) {
-  const running = badge.actual === 'running';
+  const running = runningNow(badge);
   const done = doneInRun(badge);
-  if (!badge.waiting && !running && !done) return null;
+  const settled = settledInRun(badge);
+  if (!badge.waiting && !running && !done && !settled) return null;
   return (
     <div className="rc-run-marks rc-run-status">
       {badge.waiting && <Waiting />}
       {running && <Spinner />}
       {done && <Done />}
+      {settled && <Settled title={badge.settled!} />}
     </div>
   );
 }
 
 /**
- * The marks drawn over a step's top right corner: instance progress, the S, U
- * or M letter and the saved indicator. Like the run status they sit outside
- * the node's flow, so a change never resizes the node (which would lay the
- * diagram out again).
+ * The marks drawn over a step's top right corner: what its time window left
+ * of the files, instance progress, the S, U or M letter and the saved
+ * indicator. Like the run status they sit outside the node's flow, so a change
+ * never resizes the node (which would lay the diagram out again).
  */
 function RunMarks({ badge }: { badge: StepBadge }) {
   const letter = tierLetter(badge);
   const saved = badge.saved;
-  if (!badge.progress && !letter && !saved && !badge.willSave) return null;
+  if (!badge.narrowed && !badge.progress && !letter && !saved && !badge.willSave) return null;
   return (
     <div className="rc-run-marks">
+      {badge.narrowed && (
+        <span className="rc-run-mark rc-run-narrowed" title={badge.narrowed.title}>
+          {badge.narrowed.text}
+        </span>
+      )}
       {badge.progress && (
-        <span className="rc-run-mark rc-run-progress" title="Instances done">
+        <span className="rc-run-mark rc-run-progress" title={badge.progress.title ?? 'Instances done'}>
           {badge.progress.done}/{badge.progress.count ?? '?'}
         </span>
       )}
@@ -106,7 +125,7 @@ export function eyeLook(badge: StepBadge | null, checkpoint: GraphStep['checkpoi
   const partly = badge?.partly;
   if (partly) {
     return {
-      title: `${partly.count} of ${partly.of ?? '?'} instances saved: show draws them`,
+      title: `${partly.count} of ${partly.of ?? '?'} ${partly.withData ? 'files with data' : 'instances'} saved: show draws them`,
       className: 'rc-eye-saved rc-eye-part',
     };
   }
@@ -164,7 +183,9 @@ export function StepNode({ data }: ViewNodeProps<'step'>) {
   const eye = eyeLook(badge, step.checkpoint);
   const save = checkpointLook(step.checkpoint);
   const editable = canEdit?.(step.document) ?? false;
-  const title = badge?.note ?? (badge ? statusTitle(badge) : undefined);
+  // What the run found comes before what the preview expected.
+  const found = badge && (settledInRun(badge) || doneInRun(badge)) ? badge.settled : null;
+  const title = found ?? badge?.note ?? (badge ? statusTitle(badge) : undefined);
 
   return (
     <div

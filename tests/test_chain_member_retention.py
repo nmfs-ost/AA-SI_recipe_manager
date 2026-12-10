@@ -10,7 +10,8 @@ retained for no one. Measured on HB1603's per-file chain that came to 76 MiB an
 instance, 57 GiB by instance 766 of 3322.
 
 Small JSON-native results are still carried: result.outputs is expected to hold
-them and they cost nothing.
+them and they cost nothing. A checkpointed member's small JSON result is
+carried too when the client would otherwise read it back from the cache.
 """
 
 from __future__ import annotations
@@ -18,7 +19,10 @@ from __future__ import annotations
 import numpy as np
 import xarray as xr
 
-from aa_recipe_manager.executor.engine.tasks import _inline_outputs
+from aa_recipe_manager.executor.engine.tasks import (
+    _CARRIED_JSON_CHARS,
+    _inline_outputs,
+)
 
 
 def _heavy():
@@ -60,3 +64,27 @@ def test_a_mixed_result_counts_as_heavy():
     mixed = {"n": 8, "ds_Sv": xr.Dataset({"Sv": (("x",), np.zeros(10))})}
 
     assert _inline_outputs(mixed, checkpointed=False, externally_read=False) is None
+
+
+def _handed_back(out):
+    return _inline_outputs(
+        out, checkpointed=True, externally_read=True, client_reads=True
+    )
+
+
+def test_a_small_saved_result_the_client_reads_is_handed_back():
+    """The client would otherwise read each instance back from the cache."""
+    assert _handed_back(_light()) == _light()
+
+
+def test_a_handed_back_result_equals_its_reload():
+    """It goes through JSON, as the saved value does."""
+    assert _handed_back({"pair": (1, 2)}) == {"pair": [1, 2]}
+
+
+def test_a_saved_dataset_is_reloaded_not_handed_back():
+    assert _handed_back(_heavy()) is None
+
+
+def test_a_large_saved_json_result_is_reloaded():
+    assert _handed_back({"text": "x" * _CARRIED_JSON_CHARS}) is None

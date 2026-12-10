@@ -11,6 +11,7 @@ backends consult these.
 from __future__ import annotations
 
 import warnings
+from collections.abc import Container
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -49,7 +50,7 @@ def resolve_prefect_config(dag: PipelineDAG, node: DAGNode) -> dict[str, Any]:
 
 
 def _resolve_unit(
-    dag: PipelineDAG, unit: Unit, resolver
+    dag: PipelineDAG, unit: Unit, resolver, running: Container[str] | None
 ) -> dict[str, Any]:
     """Resolve one unit's config: a step is direct; a chain merges members.
 
@@ -57,11 +58,17 @@ def _resolve_unit(
     conflicting key across members is surfaced as a warning so a recipe author
     notices that two steps in one fan-out chain disagree on, say, the worker
     scheduler.
+
+    Only the members in ``running`` count, when it is given: a member loaded
+    from the cache or skipped needs none of what it asks for, such as the
+    worker processes a raw file reader wants.
     """
     if not unit.is_chain:
         return resolver(dag, dag.nodes[unit.first])
     merged: dict[str, Any] = {}
     for mid in unit.member_ids:
+        if running is not None and mid not in running:
+            continue
         step_cfg = resolver(dag, dag.nodes[mid])
         for key, value in step_cfg.items():
             if key in merged and merged[key] != value:
@@ -76,11 +83,18 @@ def _resolve_unit(
     return merged
 
 
-def resolve_unit_dask_config(dag: PipelineDAG, unit: Unit) -> dict[str, Any]:
-    """Merged ``dask_config`` for a schedulable unit (step or chain)."""
-    return _resolve_unit(dag, unit, resolve_dask_config)
+def resolve_unit_dask_config(
+    dag: PipelineDAG, unit: Unit, running: Container[str] | None = None
+) -> dict[str, Any]:
+    """Merged ``dask_config`` for a schedulable unit (step or chain).
+
+    ``running`` names the chain members that will run; None counts them all.
+    """
+    return _resolve_unit(dag, unit, resolve_dask_config, running)
 
 
-def resolve_unit_prefect_config(dag: PipelineDAG, unit: Unit) -> dict[str, Any]:
-    """Merged ``prefect_config`` for a schedulable unit (step or chain)."""
-    return _resolve_unit(dag, unit, resolve_prefect_config)
+def resolve_unit_prefect_config(
+    dag: PipelineDAG, unit: Unit, running: Container[str] | None = None
+) -> dict[str, Any]:
+    """Merged ``prefect_config`` for a schedulable unit; see the Dask form."""
+    return _resolve_unit(dag, unit, resolve_prefect_config, running)

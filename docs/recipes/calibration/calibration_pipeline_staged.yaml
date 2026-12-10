@@ -127,9 +127,9 @@ steps:
     params:
       raw_file_path: ${_item}
       verbose: false
-      # Reads a growing prefix, 8 MiB doubling to this cap, until every
-      # channel's Parameter datagram is in hand. RL2307's FM files climb past
-      # the first rung; a file that never settles is read whole.
+      # Reads a growing prefix, 1 MiB doubling to this cap, until the channel
+      # settings and the first ping are in hand. Most files settle on the
+      # first rung; a file that never settles is read whole.
       max_scan_bytes: 134217728  # 128 MiB
 
   - id: record_raw_configs

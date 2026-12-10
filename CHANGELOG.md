@@ -7,6 +7,102 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed: a Dask run's memory grew with every task of a large fan-out
+
+- The run context went to the workers inside every task message. It carries
+  each step's fingerprint payload, which for a folder input lists every file
+  in the folder, and Dask keeps its recent messages. On the RL2604 raw file
+  scan (18,587 files, a folder of 40,617 entries) that kept two copies of the
+  listing per file scanned: 7 GB after 156 files with four thread workers. The
+  context is now sent to a client's workers once and each task message refers
+  to it. The same scan stayed at 0.57 GB over 1,493 files.
+- A task still works on its own copy of the context object, so no two tasks
+  share a checkpoint store. Results and step hashes are unchanged.
+
+### Changed: small saved results come back with their task
+
+- When a step outside a mapped chain reads a checkpointed member, the client
+  read every instance back from the cache when the chain finished, one at a
+  time: about a quarter second each against a bucket, 26 minutes for the 5,763
+  raw file scans of RL2307. A result that is all JSON and under 64 KiB now
+  comes back with the task that computed it. For a cache hit the worker reads
+  it, so the reads run on every worker at once. The value goes through JSON
+  first and equals what a reload gives.
+- Datasets and other saved data are reloaded lazily by the client as before.
+  No step hash moves and nothing about the cache changes.
+- `TieredCheckpointStore.load_json` and `CheckpointManager.load_json` load an
+  instance whose outputs are all saved as JSON, and give None otherwise.
+
+### Added: `convert_float_precision` op
+
+- Converts the per-sample variables of an Sv dataset (Sv, echo_range, depth) to
+  32-bit floats. Placed before the checkpointed Sv step of a survey recipe, it
+  cuts the saved Sv to less than half: 166 MiB against 359 on a full HB2407
+  file. No existing recipe uses it, so no step hash moves.
+
+### Changed: faster windowed runs over a bucket cache
+
+- A file's saved Sv on a bucket is downloaded once per file, where each
+  compute on it read it again. Chunks stay in memory, compressed, up to 512 MiB
+  per saved result, until the file's steps finish. It uses zarr's experimental
+  cache store, and turns itself off if the installed zarr lacks it or has
+  changed it. A two hour HB1603 window, six files, ran in 3 minutes where it
+  took 11 sequentially, and in 2.4 where it took 10 with four Dask workers.
+- Under Dask and Prefect, a file with nothing to compute or load (outside the
+  window, by the span index or the empty index) runs in the main process
+  instead of being sent to a worker.
+- A step's `execution` hints count only when the step runs. HB1603's
+  `read_raw` asks for worker processes, and used to force them on every run of
+  the per-file chain, even when it was skipped; the run's own scheduler setting
+  now applies.
+- No step hash moves.
+
+### Changed: empty files of a windowed run cost one index file, not an entry each
+
+- A time window over a survey leaves most files empty. Each used to be saved
+  as its own cache entry for every saved per-file step: about 13,000 small
+  files for a two hour window over the 3,322 files of HB1603. Their instance
+  hashes are now listed in one file per step, under `_empty_index/` in the
+  cache folder. Skipping the files outside a window takes seconds, where it
+  took over three minutes on a laptop.
+- Previews, `--only` runs, reruns and `aa-recipe artifacts` treat a recorded
+  file as cached, as they treated its entry. `artifacts` reports how many
+  are empty. Entries of nulls saved before are still read.
+- The client says so when every file of a step is empty.
+- `clean --all` removes the index; the default `clean` removes it for the
+  steps it clears.
+- The cache entry of each file no longer repeats the run's whole raw file
+  list: about 2 KB against 280 KB on HB1603. The list stays on the entries
+  of steps that are not per file, and in the provenance record.
+- No step hash moves.
+
+### Fixed: a windowed run still read the cache for every file the span index skipped
+
+- When the span index showed a file outside the window, the window step was
+  skipped, but a later step of the chain that also reads another saved step
+  (HB1603's `dive_depth` takes the survey's transducer depth) still had that
+  checkpoint probed and opened for every skipped file: about one second per
+  file against a bucket, 3,316 times for a two hour HB1603 window. A step
+  that reads an empty step as its data is now known to be empty before the
+  file runs, so nothing it reads is fetched. No step hash moves.
+
+### Fixed: a resumed run on a bucket cache failed after its last file
+
+- A run that resumed a partly finished per-file chain with Dask process workers
+  listed the step's cache folder at the start, and fsspec kept that listing for
+  the life of the process. Entries the workers saved later were then reported
+  missing, so the run stopped with "no checkpoint for step ..." once every file
+  was done (HB2407, 1554 files, 4.7 hours in). The finished files were saved
+  and a rerun picked them up. `StorageLocation.listdir` now reads a remote
+  folder fresh and does not keep the listing.
+
+### Added: a failed run says why in its manifest and log
+
+- `manifest.json` of a failed run has an `error` entry with the exception's
+  type and message and the step that raised it, if one did.
+  `standard_out.txt` ends with the error and its traceback, including an error
+  raised between steps, which used to leave nothing there.
+
 ### Fixed: a Dask process worker computes its own task's arrays
 
 - Inside a task on a local process worker, a dask compute (any lazy array an

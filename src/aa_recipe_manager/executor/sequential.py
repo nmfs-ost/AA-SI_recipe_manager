@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import time
+import traceback
 import warnings
 from collections.abc import Iterable
 from datetime import datetime, timezone
@@ -121,6 +122,14 @@ def _with_cached_raw_list_sources(
 def _is_transient_windows_lock(exc: OSError) -> bool:
     """Return True for the common transient Windows file-lock error."""
     return isinstance(exc, PermissionError) and getattr(exc, "winerror", None) == 32
+
+
+def _error_text(error: BaseException) -> str:
+    """The exception's message, or a placeholder when it cannot be printed."""
+    try:
+        return str(error)
+    except Exception:
+        return f"<unprintable {type(error).__name__}>"
 
 
 class SequentialExecutor:
@@ -342,6 +351,12 @@ class SequentialExecutor:
         except BaseException as exc:
             status = "failed"
             error = exc
+            # A failing step reports itself, but an error between steps has
+            # nothing else that puts it in the log.
+            log_sink.write(
+                f"\n=== run FAILED: {type(exc).__name__}: {_error_text(exc)} ===\n"
+                f"{''.join(traceback.format_tb(exc.__traceback__))}"
+            )
             raise
         finally:
             # Scratch cleanup runs before the log is closed and uploaded so a
@@ -390,6 +405,7 @@ class SequentialExecutor:
                 started_at=run_started_at,
                 write_tier=cache_write_tier,
                 force_steps=force_steps,
+                error=error,
             )
             if emitter.failed is not None:
                 result.logs.append(f"warning: event sink failed: {emitter.failed}")
@@ -437,12 +453,7 @@ class SequentialExecutor:
         error: BaseException | None,
     ) -> None:
         """Emit the closing ``run_finished`` event."""
-        message = None
-        if error is not None:
-            try:
-                message = str(error)
-            except Exception:
-                message = f"<unprintable {type(error).__name__}>"
+        message = None if error is None else _error_text(error)
         emitter.emit(
             "run_finished",
             status=status,
@@ -530,14 +541,16 @@ class SequentialExecutor:
         started_at: str,
         write_tier: str,
         force_steps: Iterable[str] = (),
+        error: BaseException | None = None,
     ) -> None:
         """Write the per-run ``manifest.json`` into the outputs directory.
 
         The manifest answers "where is my product?" definitively without
         copying anything: per-step disposition (computed / hit user cache /
         hit survey cache / pruned / marker), absolute artifact URIs, and
-        timings. Best-effort — a manifest failure never masks the run's own
-        outcome.
+        timings. A failed run's manifest also has an ``error`` entry: its type,
+        message and, when a step raised it, the step. Best-effort — a
+        manifest failure never masks the run's own outcome.
         """
         if outputs_loc is None:
             return
@@ -568,6 +581,12 @@ class SequentialExecutor:
             "migrated": dict(result.migrated),
             "environment_mismatches": result.environment_mismatches,
         }
+        if error is not None:
+            manifest["error"] = {
+                "type": type(error).__name__,
+                "message": _error_text(error),
+                "step": getattr(error, "step_id", None),
+            }
         try:
             outputs_loc.mkdir()
             manifest_loc = outputs_loc / MANIFEST_FILENAME

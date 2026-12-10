@@ -137,7 +137,13 @@ class ExecutionResult:
 
 @runtime_checkable
 class ProgressCallback(Protocol):
-    """Callback interface invoked by executors as steps make progress."""
+    """Callback interface invoked by executors as steps make progress.
+
+    Two more methods are called when the callback has them, each with the data
+    of a run event: ``on_chain_start(data)`` with ``chain_started``, before the
+    chain's members start, and ``on_instance_end(data)`` with
+    ``instance_finished``.
+    """
 
     def on_step_start(
         self, step_id: str, index: int, total: int

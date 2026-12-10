@@ -14,9 +14,21 @@ A run reports itself as a stream of :class:`RunEvent` objects sent to an
   ``run_finished`` closes it: when one instance of a mapped chain fails, only
   the failing member gets ``step_failed``, which lists the chain's members in
   ``chain``, and a cancel leaves a partly run chain without an end.
-* ``log`` carries captured output tagged with its step. Output from a process
-  worker cannot stream; it arrives in one ``buffered`` event just before the
-  step's ``step_finished`` or ``step_failed``.
+* ``chain_started`` comes just before the ``step_started`` events of a mapped
+  or swept chain's members, which are then ``summarized``. It is a forecast of
+  what the chain will do (:func:`chain_lines` words it), made before any
+  instance runs, so an instance can still find more or less to do. A chain
+  with no instances has none of these. Every ``instance_finished`` follows the
+  starts and carries the chain's tally so far in ``progress``, as totals.
+* ``step_finished`` is ``summarized`` too for a member that computed nothing,
+  as the forecast said. It still comes only once the whole chain is done.
+* ``log`` carries captured output tagged with its step, and inside a chain
+  with the instance it came from: ``chain`` (the ``step`` of the chain's
+  ``chain_started`` and ``instance_finished`` events), ``instance`` and
+  ``label``. An instance's output comes before its ``instance_finished``.
+  Output from a process worker cannot stream; it arrives in one ``buffered``
+  event just before that ``instance_finished``, or before the step's
+  ``step_finished`` or ``step_failed``.
 * ``warning`` carries a message the user should see.
 * ``run_finished`` closes the stream. It is emitted once ``execute`` was
   entered, also when the run fails or is cancelled. An argument error raised
@@ -40,13 +52,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TextIO, runtime_checkable
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Mapping, Sequence
 
     from aa_recipe_manager.executor.base import ProgressCallback
+    from aa_recipe_manager.executor.runtime_context import ExecutionContext
 
 EVENT_KINDS = (
     "run_started",
     "plan",
+    "chain_started",
     "step_started",
     "instance_finished",
     "step_finished",
@@ -172,12 +186,27 @@ class JsonlEventSink:
         self.close()
 
 
+def call_progress_hook(
+    progress: ProgressCallback, name: str, data: Mapping[str, Any]
+) -> None:
+    """Call an optional progress hook with an event's data, when it exists.
+
+    The hooks are ``on_chain_start(data)`` for ``chain_started`` and
+    ``on_instance_end(data)`` for ``instance_finished``.
+    """
+    hook = getattr(progress, name, None)
+    if hook is not None:
+        hook(data)
+
+
 class ProgressEventSink:
     """Drive a :class:`ProgressCallback` from events.
 
     ``step_started`` calls ``on_step_start``; ``step_finished`` and
-    ``step_failed`` call ``on_step_end``. Other kinds are ignored. A failure
-    is passed on as a :class:`PipelineExecutionError` rebuilt from the event.
+    ``step_failed`` call ``on_step_end``; ``chain_started`` and
+    ``instance_finished`` call the optional hooks (:func:`call_progress_hook`).
+    Other kinds are ignored. A failure is passed on as a
+    :class:`PipelineExecutionError` rebuilt from the event.
     """
 
     def __init__(self, progress: ProgressCallback) -> None:
@@ -185,7 +214,11 @@ class ProgressEventSink:
 
     def emit(self, event: RunEvent) -> None:
         data = event.data
-        if event.kind == "step_started":
+        if event.kind == "chain_started":
+            call_progress_hook(self._progress, "on_chain_start", data)
+        elif event.kind == "instance_finished":
+            call_progress_hook(self._progress, "on_instance_end", data)
+        elif event.kind == "step_started":
             self._progress.on_step_start(data["step"], data["index"], data["total"])
         elif event.kind == "step_finished":
             self._progress.on_step_end(
@@ -206,6 +239,111 @@ class ProgressEventSink:
                 elapsed=data["seconds"],
                 error=PipelineExecutionError(data["step"], data["message"]),
             )
+
+
+def _count(value: int, noun: str) -> str:
+    return f"{value} {noun}{'' if value == 1 else 's'}"
+
+
+def _step_names(steps: Sequence[str], chain: Sequence[str]) -> str:
+    """Name some of a chain's steps, with a range for more than three in a row."""
+    runs: list[list[str]] = []
+    previous = None
+    for step in steps:
+        position = chain.index(step)
+        if previous is not None and position == previous + 1:
+            runs[-1].append(step)
+        else:
+            runs.append([step])
+        previous = position
+    return ", ".join(
+        f"{run[0]} to {run[-1]} ({len(run)} steps)" if len(run) > 3 else ", ".join(run)
+        for run in runs
+    )
+
+
+def _narrowing_line(data: Mapping[str, Any]) -> str | None:
+    """What the chain's time window leaves, or that it has yet to be checked."""
+    narrowed = data.get("narrowed_by")
+    if not narrowed:
+        return None
+    total, empty = data["instances"], narrowed["empty"]
+    unit, unchecked = data["unit"], narrowed["unchecked"]
+    if unchecked:
+        files = _count(total, unit)
+        if unchecked < total:
+            files = f"{unchecked} of {files}"
+        line = f"checking {files} for data in the window"
+    else:
+        kept = total - empty
+        have = "has" if kept == 1 else "have"
+        line = f"{kept} of {_count(total, unit)} {have} data in the window"
+    skipped = f"; {empty} skipped" if empty else ""
+    return f"{narrowed['step']}: {line}{skipped}"
+
+
+def chain_lines(data: Mapping[str, Any]) -> list[str]:
+    """Word a ``chain_started`` event: what the chain will do, a line for each part.
+
+    The time window's effect comes first, then the steps that are not needed,
+    those whose results are cached, and those with instances to compute. Every
+    member is in at least one of the last three; one that is partly cached is
+    in two. While the window has instances to check, the number to compute at
+    and after it is an upper bound.
+
+    Args:
+        data: The event's data.
+
+    Returns:
+        The lines, with no prefix.
+    """
+    chain, unit, members = data["chain"], data["unit"], data["members"]
+    narrowed = data.get("narrowed_by") or {}
+    bounded_from = (
+        chain.index(narrowed["step"]) if narrowed.get("unchecked") else len(chain)
+    )
+    groups: list[dict[str, list[str]]] = [{}, {}, {}]
+    for position, step in enumerate(chain):
+        counts = members[step]
+        compute, cached = counts["compute"], counts["cached"]
+        if cached:
+            tier = f" in {counts['tier']}" if counts.get("tier") else ""
+            needed = _count(compute + cached, unit)
+            groups[1].setdefault(f"cached{tier}, {cached} of {needed}", []).append(step)
+        if compute:
+            bound = "up to " if position >= bounded_from else ""
+            text = f"{bound}{_count(compute, unit)} to compute"
+            groups[2].setdefault(text, []).append(step)
+        if not cached and not compute:
+            groups[0].setdefault("not needed", []).append(step)
+    lines = [
+        f"{_step_names(steps, chain)}: {text}"
+        for group in groups
+        for text, steps in group.items()
+    ]
+    narrowing = _narrowing_line(data)
+    return lines if narrowing is None else [narrowing, *lines]
+
+
+def instance_line(data: Mapping[str, Any]) -> str | None:
+    """Word an ``instance_finished`` event as ``file a.raw ... done (2.00s), 1 of 6``.
+
+    Args:
+        data: The event's data.
+
+    Returns:
+        The line, or None for an instance that had no work, and for an event
+        recorded before these fields existed. The total is left out while the
+        time window still has instances to check.
+    """
+    progress = data.get("progress")
+    if not data.get("work") or not progress:
+        return None
+    name = data.get("label") or data["instance"] + 1
+    count = f"{progress['work_done']} so far"
+    if not progress["unchecked"]:
+        count = f"{progress['work_done']} of {progress['work']}"
+    return f"{data['unit']} {name} ... done ({data['seconds']:.2f}s), {count}"
 
 
 class EventEmitter:
@@ -337,6 +475,17 @@ class CancelFileWatcher:
         self.stop()
 
 
+def _log_source(context: ExecutionContext) -> dict[str, Any]:
+    """The fields of a ``log`` event that say what wrote it."""
+    instance = context.instance
+    return {
+        "step": context.step_id,
+        "instance": None if instance is None else instance.index,
+        "chain": None if instance is None else instance.chain,
+        "label": None if instance is None else instance.label,
+    }
+
+
 class LogTap:
     """Turn captured stdout and stderr writes into ``log`` events.
 
@@ -344,8 +493,8 @@ class LogTap:
     up to and including the last newline, so one event can carry several
     lines and there are never more events than writes. A partial line longer
     than 4096 characters (progress bars redrawn with a carriage return) is
-    sent as is. Each buffer remembers the step that wrote it, taken from the
-    execution context.
+    sent as is. Each buffer remembers the step and chain instance that wrote
+    it, taken from the execution context.
     """
 
     def __init__(self, emitter: EventEmitter) -> None:
@@ -370,42 +519,37 @@ class LogTap:
             return
         from aa_recipe_manager.executor.runtime_context import get_execution_context
 
-        step = get_execution_context().step_id
+        source = _log_source(get_execution_context())
         buffers = self._buffers()
         held = buffers.get(stream)
-        if held is not None and held[0] != step:
+        if held is not None and held[0] != source:
             self._send(held[0], stream, held[1])
             held = None
         pending = text if held is None else held[1] + text
         cut = pending.rfind("\n") + 1
         if cut:
-            self._send(step, stream, pending[:cut])
+            self._send(source, stream, pending[:cut])
             pending = pending[cut:]
         if len(pending) > _MAX_PARTIAL_LINE:
-            self._send(step, stream, pending)
+            self._send(source, stream, pending)
             pending = ""
         if pending:
-            buffers[stream] = [step, pending]
+            buffers[stream] = [source, pending]
         else:
             buffers.pop(stream, None)
 
     def flush(self) -> None:
         """Send whatever the current thread still holds."""
         buffers = self._buffers()
-        for stream, (step, text) in list(buffers.items()):
-            self._send(step, stream, text)
+        for stream, (source, text) in list(buffers.items()):
+            self._send(source, stream, text)
         buffers.clear()
 
-    def _send(self, step: str | None, stream: str, text: str) -> None:
+    def _send(self, source: dict[str, Any], stream: str, text: str) -> None:
         self._local.emitting = True
         try:
             self._emitter.emit(
-                "log",
-                step=step,
-                stream=stream,
-                text=text,
-                buffered=False,
-                instance=None,
+                "log", stream=stream, text=text, buffered=False, **source
             )
         finally:
             self._local.emitting = False
@@ -428,9 +572,8 @@ class EventLogHandler(logging.Handler):
             return
         self._emitter.emit(
             "log",
-            step=get_execution_context().step_id,
             stream="logging",
             text=text + "\n",
             buffered=False,
-            instance=None,
+            **_log_source(get_execution_context()),
         )

@@ -225,6 +225,36 @@ def test_log_entries_progress_lines_match_the_client(name):
     assert all(entry["instance"] is None and not entry["buffered"] for entry in entries)
 
 
+def _web_events(name):
+    text = (WEB_FIXTURES / f"{name}.events.jsonl").read_text("utf-8")
+    return [json.loads(line) for line in text.splitlines() if line.strip()]
+
+
+@pytest.mark.parametrize("name", ["windowed", "unindexed", "chains"])
+def test_log_entries_of_a_mapped_chain_match_the_client(name):
+    """Every stream, with the fields the Logs pane groups and filters by."""
+    expected = json.loads((WEB_FIXTURES / "progress.expected.json").read_text("utf-8"))
+    rows = []
+    for entry in tail.log_entries(_web_events(name), step=None, stream=None):
+        fields = {
+            key: entry[key]
+            for key in ("chain", "instance", "label", "steps")
+            if entry[key] is not None
+        }
+        row = [entry["seq"], entry["step"], entry["text"]]
+        rows.append([*row, fields] if fields else row)
+    assert rows == expected[name]
+
+
+def test_a_settled_chain_member_keeps_its_summary_under_the_step_filter():
+    """Its own start and finish lines are folded into the summary."""
+    entries = tail.log_entries(_web_events("chains")[:9], step="read_raw", stream=None)
+    assert [entry["seq"] for entry in entries] == [1]
+    assert entries[0]["step"] is None
+    entries = tail.log_entries(_web_events("windowed"), step="sv", stream="progress")
+    assert [entry["seq"] for entry in entries] == [7, 17, 20], "the files that read it"
+
+
 def test_log_entries_keep_a_steps_progress_lines():
     text = (WEB_FIXTURES / "cached.events.jsonl").read_text("utf-8")
     events = [json.loads(line) for line in text.splitlines() if line.strip()]

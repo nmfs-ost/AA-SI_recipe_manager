@@ -850,7 +850,7 @@ def test_demo_copy_undo_and_redo(cli_runner, tmp_path):
     shutil.copy2(UC1 / "demo_dive_analysis.yaml", src)
     shutil.copytree(UC1 / "sub_recipes", src / "sub_recipes")
     root = src / "demo_dive_analysis.yaml"
-    lvl2 = "sub_recipes/processing_lvl_2_user.yaml"
+    lvl2 = "sub_recipes/processing_lvl_2_user_survey_seabed.yaml"
     work = tmp_path / "work"
     args = ["edit", str(root), "--copy-to", str(work)]
 

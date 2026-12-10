@@ -71,6 +71,9 @@ _LEGACY_CACHE_DIRS = (
 #: Root folder of the instance time span index (see ``executor/spans.py``).
 _SPAN_INDEX_DIR = "_span_index"
 
+#: Root folder of the empty instance index (see ``executor/empties.py``).
+_EMPTY_INDEX_DIR = "_empty_index"
+
 #: Note left at an entry's address naming the hash an alias records it at
 #: (see :meth:`CheckpointManager.write_alias`).
 ALIASED_FILENAME = "aliased.json"
@@ -2031,7 +2034,51 @@ def _is_json_safe(value: Any) -> bool:
     return False
 
 
-def _deserialize_output(loc: StorageLocation, fmt: str) -> Any:
+#: Most bytes of one remote Zarr store kept by :func:`_read_once_store`.
+_READ_ONCE_MAX_BYTES = 512 * 2**20
+
+
+def _read_once_store(loc: StorageLocation, storage_options: Any) -> Any:
+    """A remote Zarr store whose chunks are downloaded once, or None.
+
+    Lazy data is read again by every compute on it, and a per-file chain
+    computes several times on one file's Sv. Chunks stay in memory, compressed,
+    as they are first read, so a chain that turns out to need no data downloads
+    none. None when the installed zarr has no cache store, or one this code
+    cannot build: it is an experimental zarr API, and a load without it is
+    only slower.
+    """
+    try:
+        from zarr.experimental.cache_store import CacheStore
+        from zarr.storage import FsspecStore, MemoryStore
+
+        return CacheStore(
+            FsspecStore.from_url(
+                loc.url, storage_options=dict(storage_options or {}), read_only=True
+            ),
+            cache_store=MemoryStore(),
+            max_size=_READ_ONCE_MAX_BYTES,
+        )
+    except Exception:
+        return None
+
+
+def _open_read_once(loc: StorageLocation, storage_options: Any) -> Any:
+    """Open a remote Zarr dataset through :func:`_read_once_store`, or None."""
+    store = _read_once_store(loc, storage_options)
+    if store is None:
+        return None
+    import xarray as xr
+
+    try:
+        return xr.open_dataset(store, engine="zarr", chunks={})
+    except Exception:
+        return None
+
+
+def _deserialize_output(
+    loc: StorageLocation, fmt: str, *, keep_reads: bool = False
+) -> Any:
     # None (not an empty dict) when there are no options: xarray/zarr and
     # echopype reject an empty storage_options dict as "provided but unused".
     remote_options = None if loc.is_local else (dict(loc.storage_options) or None)
@@ -2054,6 +2101,10 @@ def _deserialize_output(loc: StorageLocation, fmt: str) -> Any:
         import xarray as xr
 
         return xr.open_dataset(str(loc.as_local_path()))["_da"]
+    if fmt in ("zarr", "zarr_da") and keep_reads and not loc.is_local:
+        ds = _open_read_once(loc, remote_options)
+        if ds is not None:
+            return ds["_da"] if fmt == "zarr_da" else ds
     if fmt == "zarr":
         import xarray as xr
 
@@ -2388,8 +2439,21 @@ class CheckpointManager:
         return expected is not None and meta.step_hash == expected
 
     def load(
-        self, step_id: str, *, instance_hash: str | None = None
+        self,
+        step_id: str,
+        *,
+        instance_hash: str | None = None,
+        keep_reads: bool = False,
     ) -> dict[str, Any]:
+        """Load a saved step's outputs, Zarr data lazily.
+
+        Args:
+            step_id: The step.
+            instance_hash: The instance of a mapped step, or None.
+            keep_reads: Keep each remote Zarr chunk in memory once it is read
+                (see :func:`_read_once_store`). For a result that is computed
+                on several times and then dropped.
+        """
         expected = instance_hash or self._hashes.get(step_id)
         meta = self._read_meta(step_id, expected)
         if meta is None:
@@ -2402,9 +2466,30 @@ class CheckpointManager:
         loaded: dict[str, Any] = {}
         for out_name, entry in meta.outputs.items():
             loaded[out_name] = _deserialize_output(
-                self._artifact_location(meta, entry["path"]), entry["format"]
+                self._artifact_location(meta, entry["path"]),
+                entry["format"],
+                keep_reads=keep_reads,
             )
         return loaded
+
+    def load_json(self, step_id: str, *, instance_hash: str) -> dict[str, Any] | None:
+        """Load an instance of a mapped step whose outputs are all saved as JSON.
+
+        Returns:
+            The outputs, or None when the entry is missing or holds an output
+            saved in another format.
+        """
+        meta = self._read_meta(step_id, instance_hash)
+        if meta is None or meta.step_hash != instance_hash:
+            return None
+        if any(entry["format"] != "json" for entry in meta.outputs.values()):
+            return None
+        return {
+            out_name: _deserialize_output(
+                self._artifact_location(meta, entry["path"]), "json"
+            )
+            for out_name, entry in meta.outputs.items()
+        }
 
     def artifact_urls(
         self, step_id: str, *, instance_hash: str | None = None
@@ -2695,13 +2780,14 @@ class CheckpointManager:
 
         Modes:
             ``intermediate``: drop entries for this DAG's intermediate steps
-                only. Steps explicitly marked ``checkpoint: always`` in the
-                recipe are protected and kept. Entries from other recipes are
-                untouched.
+                only, with those steps' empty instance index. Steps explicitly
+                marked ``checkpoint: always`` in the recipe are protected and
+                kept. Entries from other recipes are untouched.
             ``all``: drop every cache entry under the root, including legacy
                 (v1, step_id-addressed) cache directories and folders that
-                hold only an alias note. ``checkpoint: always`` marks are
-                **not** protected.
+                hold only an alias note, with the span index and the empty
+                instance index. ``checkpoint: always`` marks are **not**
+                protected.
             ``stale``: drop only entries for this DAG's steps whose hash does
                 not match the current per-step hash. Entries whose step ids
                 are unknown to this DAG are kept (they may belong to another
@@ -2770,10 +2856,17 @@ class CheckpointManager:
                 ):
                     removed.append(note_dir)
 
+        if mode == "intermediate":
+            # Their instances recorded as empty go with their entries.
+            for step_id in sorted(intermediate - protected):
+                loc = self.location / _EMPTY_INDEX_DIR / _sanitize_component(step_id)
+                if loc.exists():
+                    removed.append(loc)
+
         if mode == "all":
-            # The span index describes entries that are going too.
-            for legacy_dir in (*_LEGACY_CACHE_DIRS, _SPAN_INDEX_DIR):
-                loc = self.location / legacy_dir
+            # Both indexes describe entries that are going too.
+            for index_dir in (*_LEGACY_CACHE_DIRS, _SPAN_INDEX_DIR, _EMPTY_INDEX_DIR):
+                loc = self.location / index_dir
                 if loc.exists():
                     removed.append(loc)
 
@@ -2785,7 +2878,7 @@ class CheckpointManager:
         step_parents = {
             loc.parent
             for loc in removed
-            if loc.name not in (*_LEGACY_CACHE_DIRS, _SPAN_INDEX_DIR)
+            if loc.name not in (*_LEGACY_CACHE_DIRS, _SPAN_INDEX_DIR, _EMPTY_INDEX_DIR)
         }
         for loc in removed:
             loc.rm()

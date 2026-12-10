@@ -16,7 +16,7 @@ import {
   type ViewSettings,
 } from 'aa-si-echogram-gl';
 import type { Preview, StepPreview } from '../api/models';
-import { partlyHeld } from '../runs/badges';
+import { holdingTiers, partlyHeld } from '../runs/badges';
 import type { RunState, StepRunState } from '../runs/reducer';
 
 /** Where the client server mounts EchogramGL's routes, relative to the page. */
@@ -84,11 +84,12 @@ export function isLineLayer(layer: EchogramLayer): layer is LineLayer {
  * `not_computed`: nothing holds the current hash. `not_saved`: the preview
  * says the current hash is held, but a refresh since the last finished run
  * found nothing saved at it. `partial`: some instances of a fanned out step
- * hold it, `held` of `of`. `unknown`: no preview yet, or none for the step.
+ * hold it, `held` of `of`, counted over the files with data when `withData`.
+ * `unknown`: no preview yet, or none for the step.
  */
 export type Freshness =
   | { state: 'current' | 'available' | 'not_computed' | 'not_saved' | 'unknown' }
-  | { state: 'partial'; held: number; of: number | null };
+  | { state: 'partial'; held: number; of: number | null; withData: boolean };
 
 /** What is kept of a layer across a page reload. A row without a `kind` is a value. */
 export type SavedLayer = Pick<
@@ -113,8 +114,10 @@ export function asResolution(value: unknown): Resolution {
   return value as Resolution;
 }
 
+/** The run computed something a layer can draw: results that hold no data do not count. */
 function computedStep(step: StepRunState): boolean {
-  return step.status === 'computed' || step.instances.computed > 0;
+  const { computed, emptyComputed = 0 } = step.instances;
+  return computed > emptyComputed || (step.status === 'computed' && !emptyComputed);
 }
 
 /** The steps a finished run computed and saved, and which run it was. */
@@ -161,12 +164,12 @@ export function layerFreshness(
 ): Freshness {
   if (!step?.step_hash) return { state: 'unknown' };
   const partly = step.fanned_out ? partlyHeld(step) : null;
-  if (partly) return { state: 'partial', held: partly.count, of: partly.of };
+  if (partly) return { state: 'partial', held: partly.count, of: partly.of, withData: partly.withData };
   if (step.step_hash === layer.stepHash) {
     const rerun = Boolean(computed?.steps.has(layer.step)) && computed!.runId !== layer.drawnAfter;
     return { state: rerun ? 'available' : 'current' };
   }
-  if (step.held_by.length > 0) {
+  if (holdingTiers(step).length > 0) {
     const missed = layer.missed?.stepHash === step.step_hash && layer.missed.after === (computed?.runId ?? null);
     return { state: missed ? 'not_saved' : 'available' };
   }
@@ -175,7 +178,7 @@ export function layerFreshness(
 
 function sameFreshness(a: Freshness, b: Freshness): boolean {
   if (a.state !== 'partial' || b.state !== 'partial') return a.state === b.state;
-  return a.held === b.held && a.of === b.of;
+  return a.held === b.held && a.of === b.of && a.withData === b.withData;
 }
 
 /** What one session's freshness is read from: its run all preview and its last finished run. */

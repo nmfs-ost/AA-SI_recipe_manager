@@ -202,7 +202,7 @@ def test_to_dict_is_json_ready(tmp_path):
     found = api.step_artifacts(FIXTURES / "mapped.yaml", "proc2", user_cache_dir=cache)
     data = json.loads(json.dumps(found.to_dict()))
     assert set(data) == {
-        "step_id", "step_hash", "fanned_out", "held_by", "instances", "found",
+        "step_id", "step_hash", "fanned_out", "held_by", "instances", "found", "empty",
         "marker", "note", "artifacts",
     }
     assert set(data["artifacts"][0]) == {

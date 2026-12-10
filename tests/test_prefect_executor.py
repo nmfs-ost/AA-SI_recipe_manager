@@ -55,3 +55,24 @@ def test_step_retries_are_honored():
     result = PrefectExecutor().execute(H.build(steps))
     assert result.outputs["proc"]["out"] == 107  # 7 + 100 on the 3rd attempt
     assert H.flaky_attempts() == 3
+
+
+def test_a_mapped_chain_reports_its_forecast_and_tally(tmp_path):
+    from aa_recipe_manager.events import MemoryEventSink
+
+    sink = MemoryEventSink()
+    PrefectExecutor().execute(
+        H.build(H.map_collect_steps(mapped_callable="noisy")),
+        user_cache_dir=str(tmp_path / "cache"),
+        events=sink,
+    )
+    (started,) = sink.of("chain_started")
+    assert (started.data["instances"], started.data["work"]) == (3, 3)
+    assert started.seq < next(
+        e.seq for e in sink.of("step_started") if e.data["step"] == "proc"
+    )
+    done = [e.data for e in sink.of("instance_finished")]
+    assert sorted(d["label"] for d in done) == ["10", "20", "30"]
+    assert [d["progress"]["work_done"] for d in done] == [1, 2, 3]
+    logs = [e.data for e in sink.of("log") if e.data["chain"] == "proc"]
+    assert {d["instance"] for d in logs} == {0, 1, 2}

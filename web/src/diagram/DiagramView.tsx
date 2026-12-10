@@ -28,7 +28,7 @@ import {
   type ReactNode,
 } from 'react';
 import type { Graph, StepNode as GraphStep } from '../api/graph';
-import { doneInRun, notNeeded, skippedCached, type StepBadge } from '../runs/badges';
+import { doneInRun, notNeeded, runningNow, settledInRun, skippedCached, type StepBadge } from '../runs/badges';
 import { NOT_NEEDED_TITLE, SKIPPED_CACHED_TITLE } from '../runs/wording';
 import type { StepRunState } from '../runs/reducer';
 import { useViewStore } from '../state/view';
@@ -106,13 +106,18 @@ const STATUS_LEGEND: { swatch: string; label: string; icon?: IconName; has: (bad
     has: (b) => b.predicted === 'compute' || b.actual === 'computed',
   },
   { swatch: 'rc-key-waiting', label: WAITING_TITLE, icon: 'clockHands', has: (b) => b.waiting },
-  { swatch: 'rc-key-running', label: 'Running', has: (b) => b.actual === 'running' },
+  { swatch: 'rc-key-running', label: 'Running', has: runningNow },
   { swatch: 'rc-key-done', label: DONE_TITLE, icon: 'check', has: doneInRun },
+  { swatch: 'rc-key-settled', label: 'Nothing to compute in this run', icon: 'check', has: settledInRun },
   { swatch: 'rc-key-pruned', label: SKIPPED_CACHED_TITLE, has: skippedCached },
   { swatch: 'rc-key-untargeted', label: NOT_NEEDED_TITLE, has: notNeeded },
   { swatch: 'rc-key-unknown', label: 'Instances not yet known', has: (b) => b.predicted === 'unknown' },
   { swatch: 'rc-key-failed', label: 'Failed (click for its log)', has: (b) => b.actual === 'failed' },
-  { swatch: 'rc-key-stopped', label: 'Stopped or not run', has: (b) => b.actual === 'stopped' || b.actual === 'not-run' },
+  {
+    swatch: 'rc-key-stopped',
+    label: 'Stopped or not run',
+    has: (b) => (b.actual === 'stopped' && !settledInRun(b)) || b.actual === 'not-run',
+  },
   { swatch: 'rc-key-stale', label: 'Changed since the result shown', has: (b) => b.stale },
   { swatch: 'rc-key-saved', label: 'Saved result (disk mark)', has: (b) => b.saved !== null || b.willSave },
   { swatch: 'rc-key-survey-region', label: 'Survey backed', has: (b) => b.surveyBacked },

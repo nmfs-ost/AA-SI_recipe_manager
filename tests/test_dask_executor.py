@@ -251,3 +251,54 @@ def test_dask_workers_is_the_concurrency_not_a_multiplier():
         assert backend._slot_count(client) == 3
     finally:
         backend.close()
+
+
+def test_thread_instances_are_tagged_and_tallied_out_of_order(tmp_path):
+    from aa_recipe_manager.events import MemoryEventSink
+
+    sink = MemoryEventSink()
+    _dask(threads_per_worker=3).execute(
+        H.build(H.map_collect_steps(mapped_callable="noisy")),
+        user_cache_dir=str(tmp_path / "cache"),
+        events=sink,
+    )
+    logs = [e for e in sink.of("log") if e.data["chain"] == "proc"]
+    for event in logs:
+        data = event.data
+        assert data["buffered"] is False
+        assert data["label"] == str(10 * data["instance"] + 10)
+        assert f"x={data['label']}" in data["text"]
+    assert {e.data["instance"] for e in logs} == {0, 1, 2}
+    done = [e.data["progress"] for e in sink.of("instance_finished")]
+    assert [(p["done"], p["work_done"], p["work"]) for p in done] == [
+        (1, 1, 3), (2, 2, 3), (3, 3, 3),
+    ]
+
+
+@pytest.mark.slow
+def test_process_instances_send_their_tagged_output_before_they_finish(
+    tmp_path, monkeypatch
+):
+    from aa_recipe_manager.events import MemoryEventSink
+
+    monkeypatch.setenv(
+        "PYTHONPATH",
+        os.path.dirname(__file__) + os.pathsep + os.environ.get("PYTHONPATH", ""),
+    )
+    sink = MemoryEventSink()
+    try:
+        DaskExecutor("processes", n_workers=1, threads_per_worker=1).execute(
+            H.build(H.map_collect_steps(mapped_callable="noisy")),
+            user_cache_dir=str(tmp_path / "cache"),
+            events=sink,
+        )
+    except Exception as exc:  # a locked-down box may forbid spawning
+        pytest.skip(f"process cluster unavailable: {exc}")
+    logs = {e.data["instance"]: e for e in sink.of("log") if e.data["chain"] == "proc"}
+    finished = {e.data["instance"]: e for e in sink.of("instance_finished")}
+    assert set(logs) == set(finished) == {0, 1, 2}
+    for index, event in logs.items():
+        assert event.data["buffered"] is True
+        assert event.data["label"] == str(10 * index + 10)
+        assert event.seq < finished[index].seq
+    assert all(e.data["work"] for e in finished.values())

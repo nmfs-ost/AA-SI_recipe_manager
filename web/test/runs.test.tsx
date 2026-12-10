@@ -3,13 +3,15 @@ import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Preview, RunRecord } from '../src/api/models';
 import { intentFor, previewIntent, previewQuery, toStartRequest } from '../src/runs/intent';
-import { parseRunEvents } from '../src/runs/events';
+import { parseRunEvents, type RunEvent } from '../src/runs/events';
 import { initialRunState, reduceEvents } from '../src/runs/reducer';
 import { RunTable, runReason, runWhat } from '../src/runs/RunsPane';
 import { shownRun, shownRunPreview, useRunStore } from '../src/runs/store';
-import { CANCELLING_TEXT, cancellingText, runStatusText, runStatusTitle } from '../src/shell/StatusBar';
+import { CANCELLING_TEXT, cancellingText, chainText, runStatusText, runStatusTitle } from '../src/shell/StatusBar';
 import failingText from './fixtures/failing.events.jsonl?raw';
 import flatText from './fixtures/flat.events.jsonl?raw';
+import unindexedText from './fixtures/unindexed.events.jsonl?raw';
+import windowedText from './fixtures/windowed.events.jsonl?raw';
 
 const flat = parseRunEvents(flatText);
 const failing = parseRunEvents(failingText);
@@ -80,6 +82,55 @@ describe('runStatusText', () => {
       { seq: 50, time: 1, kind: 'run_finished', run_id: null, data: { status: 'cancelled' } },
     ]);
     expect(runStatusText(cancelled, true)).toBe('cancelled');
+  });
+
+  it('adds how far the files of a mapped chain are', () => {
+    const windowed = parseRunEvents(windowedText);
+    const at = (events: RunEvent[], count: number) =>
+      runStatusText(reduceEvents(initialRunState('r1'), events.slice(0, count)), false);
+    expect(at(windowed, 6)).toBe('running 2/6');
+    // No estimate until a file with work is done, and the files outside the window count for nothing.
+    expect(at(windowed, 10)).toBe('running 2/6, 0 of 2 files done');
+    expect(at(windowed, 14)).toBe('running 2/6, 0 of 2 files done');
+    expect(at(windowed, 17)).toBe('running 2/6, 1 of 2 files done, about 1 s left');
+    expect(at(windowed, 20)).toBe('running 2/6');
+
+    const unindexed = parseRunEvents(unindexedText);
+    expect(at(unindexed, 10)).toBe('running 2/6, checking files: 0 of 6');
+    expect(at(unindexed, 17)).toBe('running 2/6, checking files: 5 of 6, 1 with data so far');
+    const cancelling = reduceEvents(initialRunState('r1'), windowed.slice(0, 17));
+    expect(runStatusText(cancelling, true)).toBe('cancelling: waiting for window and count to finish');
+  });
+
+  it('words the files left, and nothing for a chain with nothing to compute', () => {
+    const started = { step: 'a', chain: ['a'], instances: 3322, unit: 'file' as const, work: 6, narrowed_by: null, members: {} };
+    const progress = { done: 2771, work_done: 2, work: 6, unchecked: 0, with_data: 2, eta_seconds: 310 };
+    const text = (over: Partial<typeof progress>, work = 6) =>
+      chainText({ started: { ...started, work }, progress: { ...progress, ...over }, finished: new Set() });
+    expect(text({})).toBe('2 of 6 files done, about 5 min left');
+    expect(text({ eta_seconds: 7800 })).toBe('2 of 6 files done, about 2 h 10 min left');
+    expect(text({ work_done: 6, eta_seconds: 0 })).toBe('6 of 6 files done');
+    expect(text({ done: 500, unchecked: 2822, work: 2824 })).toBe('checking files: 500 of 3322, 2 with data so far');
+    expect(text({ work_done: 0, work: 0 }, 0)).toBe('');
+    expect(chainText({ started: { ...started, work: 0 }, progress: null, finished: new Set() })).toBe('');
+    expect(text({ done: 3322, work_done: 6 })).toBe('');
+  });
+
+  it('says how far a chain that only checks the cache is, after any with work', () => {
+    const chain = (seq: number, step: string, work: number) => ({
+      seq, time: seq, kind: 'chain_started', run_id: null,
+      data: { step, chain: [], instances: 3322, unit: 'file', work, narrowed_by: null, members: {} },
+    });
+    const finished = (seq: number, done: number) => ({
+      seq, time: seq, kind: 'instance_finished', run_id: null,
+      data: { step: 'a', members: {}, instance: done - 1, count: 3322, work: false, empty: [], progress: { done, work_done: 0, work: 0, unchecked: 0, with_data: null, eta_seconds: null } },
+    });
+    const flatStart = reduceEvents(initialRunState('r1'), flat.slice(0, 1));
+    const text = (...events: RunEvent[]) => runStatusText(reduceEvents(flatStart, events), false);
+    expect(text(chain(91, 'a', 0))).toBe('running 0/0, checking cache: 0 of 3322 files');
+    expect(text(chain(91, 'a', 0), finished(92, 1200))).toBe('running 0/0, checking cache: 1200 of 3322 files');
+    expect(text(chain(91, 'a', 0), finished(92, 3322))).toBe('running 0/0');
+    expect(text(chain(91, 'a', 0), finished(92, 1200), chain(93, 'b', 6))).toBe('running 0/0, 0 of 6 files done');
   });
 
   it('names the steps a cancel waits for', () => {

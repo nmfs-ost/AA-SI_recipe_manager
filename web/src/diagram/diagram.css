@@ -1078,6 +1078,7 @@
 }
 
 .rc-run-status .rc-run-waiting,
+.rc-run-status .rc-run-settled,
 .rc-run-status .rc-run-done {
   border-width: 2px;
 }
@@ -1146,8 +1147,18 @@
   color: var(--rc-ok);
 }
 
+/* A mapped step with nothing to compute, while its chain may still run. */
+.rc-run-settled {
+  border-color: var(--rc-faint);
+  color: var(--rc-muted);
+}
+
 .rc-run-progress {
   color: var(--rc-accent);
+}
+
+.rc-run-narrowed {
+  color: var(--rc-muted);
 }
 
 .rc-include-complete {
@@ -1273,6 +1284,7 @@
 }
 
 .rc-key-waiting,
+.rc-key-settled,
 .rc-key-done {
   display: inline-flex;
   align-items: center;
@@ -1294,7 +1306,12 @@
   color: var(--rc-ok);
 }
 
+.rc-key-settled {
+  border: 1px solid var(--rc-faint);
+}
+
 .rc-key-waiting svg,
+.rc-key-settled svg,
 .rc-key-done svg {
   width: 8px;
   height: 8px;

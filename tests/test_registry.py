@@ -190,6 +190,7 @@ EXPECTED_BUILTIN_OPS = {
     "remove_background_noise",
     "mask_sparse_bins",
     "rechunk_dataset",
+    "convert_float_precision",
     "crop_range",
     "select_ping_time_range",
     "smooth_sv",
